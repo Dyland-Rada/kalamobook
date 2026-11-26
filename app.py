@@ -5684,6 +5684,24 @@ async def shopify_generar(
                                   "limite": limite})
 
 
+@app.post("/api/v1/shopify/descartar-generadas", tags=["Shopify"])
+async def shopify_descartar_generadas(
+    dry_run: bool = Query(True, description="True = solo decir cuantas borraria"),
+):
+    """
+    Borra las fichas aun sin publicar para poder regenerarlas.
+
+    Lo publicado no se toca. Sirve cuando una tanda sale mal -texto corrupto,
+    un prompt que habia que corregir- y hay que rehacerla: sin esto no se
+    puede, porque una ficha ya escrita deja de contar como candidata.
+    """
+    import shopify_pub as sp
+    if sp.get_status().get("status") == "running":
+        return JSONResponse(status_code=409, content={
+            "status": "error", "message": "Ya hay un job de Shopify corriendo."})
+    return JSONResponse(content=sp.descartar_generadas(dry_run=dry_run))
+
+
 @app.post("/api/v1/shopify/publicar", tags=["Shopify"])
 async def shopify_publicar(
     limite: int | None = Query(None, ge=1),

@@ -89,6 +89,47 @@ _CAMPOS = ["barcode", "name", "autor", "editorial", "idioma", "tema",
            "coleccion", "encuadernacion", "fecha", "paginas", "peso",
            "imagen", "descripcion", "list_price", "pvp_base", "precio_cegald"]
 
+# PARTE DEL CATALOGO ESTA GUARDADO CON DOBLE CODIFICACION. Son filas cuyo
+# UTF-8 se leyo en su dia como Latin-1 al importarlas, asi que "Dominguez"
+# con tilde quedo escrito "DomÃ­nguez" y "Cartone" quedo "CartonÃ©". Medido
+# sobre un lote de 201 fichas: 35 afectadas -el 17 %-, siempre en campos que
+# copiamos tal cual del libro (autor, editorial, encuadernacion), nunca en
+# lo que redacta la IA. Ahi se ve: es el nombre del autor y el de la
+# editorial lo que sale roto en la tienda.
+#
+# Se arregla al leer y no en la base de datos porque el destrozo esta
+# repartido por tres tablas de la cascada y no todas son nuestras.
+#
+# Se reconvierte SOLO la secuencia que casa con el patron, no la cadena
+# entera: un mismo campo puede traer un tramo roto y otro sano, y un
+# encode("latin-1") de toda la cadena reventaria con el sano.
+_MOJIBAKE_3 = re.compile("[âã][-¿]{2}")
+_MOJIBAKE_2 = re.compile("[Â-Å][-¿]")
+
+
+def _reparar_secuencia(m):
+    try:
+        return m.group(0).encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return m.group(0)
+
+
+def desmojibakear(valor):
+    """Deshace la doble codificacion de un campo, si la tiene."""
+    if not isinstance(valor, str) or len(valor) < 2:
+        return valor
+    for _ in range(3):
+        antes = valor
+        valor = _MOJIBAKE_3.sub(_reparar_secuencia, valor)
+        valor = _MOJIBAKE_2.sub(_reparar_secuencia, valor)
+        if valor == antes:
+            break
+    return valor
+
+
+def _fila(r) -> dict:
+    return {c: desmojibakear(v) for c, v in zip(_CAMPOS, r)}
+
 
 def datos_libro(isbn: str) -> dict | None:
     """Todo lo que sabemos del libro, con cada campo resuelto en cascada."""
@@ -97,7 +138,7 @@ def datos_libro(isbn: str) -> dict | None:
     try:
         db.execute_query(cur, _SELECT_LIBRO + " WHERE m.barcode = ?", (isbn,))
         r = cur.fetchone()
-        return dict(zip(_CAMPOS, r)) if r else None
+        return _fila(r) if r else None
     finally:
         conn.close()
 
@@ -110,7 +151,7 @@ def datos_libros(isbns: list[str]) -> dict[str, dict]:
     cur = conn.cursor()
     try:
         cur.execute(_SELECT_LIBRO + " WHERE m.barcode = ANY(%s)", (list(isbns),))
-        return {r[0]: dict(zip(_CAMPOS, r)) for r in cur.fetchall()}
+        return {r[0]: _fila(r) for r in cur.fetchall()}
     finally:
         conn.close()
 

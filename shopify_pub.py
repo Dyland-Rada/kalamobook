@@ -498,6 +498,31 @@ CONCURRENCIA = int(os.environ.get("SHOPIFY_GEN_CONCURRENCIA", "10"))
 DIR_SALIDA = os.environ.get("SHOPIFY_DIR", "reports")
 
 
+def descartar_generadas(dry_run: bool = True) -> dict:
+    """
+    Borra las fichas que estan en 'generado' para que se vuelvan a generar.
+
+    Hace falta porque candidatos_sin_publicar() excluye todo lo que ya tiene
+    fila en la tabla: sin esto, una ficha mal generada se queda como esta
+    para siempre. Las publicadas NO se tocan -son lo que hay en la tienda-,
+    solo lo que aun no ha salido de casa.
+    """
+    ensure_schema()
+    conn = db.get_connection()
+    cur = conn.cursor()
+    try:
+        db.execute_query(cur, f"SELECT COUNT(*) FROM {TABLA} WHERE estado = 'generado'")
+        cuantas = int(cur.fetchone()[0])
+        if dry_run:
+            return {"status": "completed", "dry_run": True, "borraria": cuantas}
+        db.execute_query(cur, f"DELETE FROM {TABLA} WHERE estado = 'generado'")
+        borradas = cur.rowcount or 0
+        conn.commit()
+        return {"status": "completed", "dry_run": False, "borradas": borradas}
+    finally:
+        conn.close()
+
+
 def _guardar_fichas(filas: list[dict]):
     """Deja las fichas en la tabla como 'generado', listas para exportar."""
     from psycopg2.extras import execute_values
