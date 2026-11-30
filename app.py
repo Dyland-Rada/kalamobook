@@ -3418,6 +3418,76 @@ async def audit_stock_proveedor():
     return JSONResponse(content={"proveedores": rows, "total": total})
 
 
+# ─── Recepciones: lo que los proveedores ya nos mandan ───────────────
+# Server A guarda el detalle de albaranes, facturas, abonos y estados en
+# sus tablas desde hace meses. Aqui no se leian. Esto solo lee.
+
+@app.get("/api/v1/recepciones/inventario", tags=["Recepciones"])
+async def recepciones_inventario():
+    """
+    Que hay de verdad en cada tabla: filas, desde cuando, cuantos
+    proveedores y que valores trae la columna de estado.
+
+    Primera parada antes de interpretar nada: los codigos de estado se
+    miran aqui, no se dan por supuestos.
+    """
+    import recepciones
+    return JSONResponse(content=await asyncio.to_thread(recepciones.inventario))
+
+
+@app.get("/api/v1/recepciones/por-proveedor", tags=["Recepciones"])
+async def recepciones_por_proveedor(
+    tabla: str = Query("envios", description="envios | facturas | abonos | estados"),
+    dias: int = Query(90, ge=1, le=3650),
+):
+    """Cuanto ha mandado cada proveedor en la ventana y cuando fue lo ultimo."""
+    import recepciones
+    return JSONResponse(content=await asyncio.to_thread(
+        recepciones.por_proveedor, tabla, dias))
+
+
+@app.get("/api/v1/recepciones/albaranes", tags=["Recepciones"])
+async def recepciones_albaranes(
+    proveedor: str | None = Query(None, description="proveedor_email"),
+    isbn: str | None = Query(None, max_length=20),
+    dias: int = Query(30, ge=1, le=3650),
+    limit: int = Query(200, ge=1, le=5000),
+):
+    """Las lineas de albaran tal y como entraron: lo que dicen haber servido."""
+    import recepciones
+    return JSONResponse(content=await asyncio.to_thread(
+        recepciones.albaranes, proveedor, isbn, dias, limit))
+
+
+@app.get("/api/v1/recepciones/conciliacion", tags=["Recepciones"])
+async def recepciones_conciliacion(
+    dias: int = Query(90, ge=1, le=3650),
+    proveedor: str | None = Query(None, description="proveedor_email"),
+    solo_sin_factura: bool = Query(False, description="solo albaranes sin factura"),
+    limit: int = Query(500, ge=1, le=5000),
+):
+    """
+    Albaran contra factura: que nos han servido y que de eso esta facturado.
+
+    La conciliacion del acta (pedido contra factura) necesita que primero
+    salgan pedidos nuestros. Esta se puede hacer ya.
+    """
+    import recepciones
+    return JSONResponse(content=await asyncio.to_thread(
+        recepciones.conciliacion, dias, proveedor, solo_sin_factura, limit))
+
+
+@app.get("/api/v1/recepciones/pendientes", tags=["Recepciones"])
+async def recepciones_pendientes(
+    proveedor: str | None = Query(None, description="proveedor_email"),
+    limit: int = Query(300, ge=1, le=5000),
+):
+    """El ultimo estado que nos ha dado cada proveedor de cada ISBN."""
+    import recepciones
+    return JSONResponse(content=await asyncio.to_thread(
+        recepciones.pendientes, proveedor, limit))
+
+
 # ─── Admin: schema info + forzar migraciones sin redeploy ────────────
 
 @app.get("/api/v1/admin/schema-info", tags=["Admin"])
