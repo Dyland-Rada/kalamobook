@@ -3525,6 +3525,57 @@ async def pedidos_previsualizar(payload: dict = Body(...)):
     return JSONResponse(content=r)
 
 
+@app.get("/api/v1/compras/proveedor", tags=["Compras"])
+async def compras_proveedor(
+    isbn: str = Query(..., description="ISBN a comprar"),
+    unidades: int = Query(1, ge=1, le=9999),
+    exigir_fresco: bool = Query(
+        False, description="Descarta tambien a quien va con retraso"),
+):
+    """
+    A quien habria que comprarle este libro, y por que no a los demas.
+    NO compra ni reserva nada: es la explicacion de la decision.
+    """
+    import seleccion_proveedor
+    return JSONResponse(content=await asyncio.to_thread(
+        seleccion_proveedor.elegir, isbn, unidades, None, exigir_fresco))
+
+
+@app.post("/api/v1/compras/plan", tags=["Compras"])
+async def compras_plan(payload: dict = Body(...)):
+    """
+    Lo mismo para una lista, agrupado por proveedor. Es el paso previo a
+    generar los ficheros de pedido: dice que iria a cada uno, que se queda
+    sin servir y quien no llega a su minimo. Cuerpo esperado:
+
+        {"lineas": [{"isbn": "...", "unidades": 2}],
+         "preferencia": ["email1", "email2"],
+         "exigir_fresco": false}
+    """
+    import seleccion_proveedor
+    lineas = payload.get("lineas") or []
+    if not isinstance(lineas, list):
+        return JSONResponse(status_code=400, content={
+            "status": "error", "message": "lineas debe ser una lista"})
+    if len(lineas) > 5000:
+        return JSONResponse(status_code=400, content={
+            "status": "error", "message": "maximo 5000 lineas por llamada"})
+    pref = payload.get("preferencia")
+    if pref is not None and not isinstance(pref, list):
+        return JSONResponse(status_code=400, content={
+            "status": "error", "message": "preferencia debe ser una lista"})
+    try:
+        r = await asyncio.to_thread(
+            seleccion_proveedor.elegir_lote, lineas, pref,
+            bool(payload.get("exigir_fresco")))
+    except Exception as e:
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
+    r["status"] = "ok"
+    r["comprado"] = False
+    return JSONResponse(content=r)
+
+
 # ─── Admin: schema info + forzar migraciones sin redeploy ────────────
 
 @app.get("/api/v1/admin/schema-info", tags=["Admin"])
