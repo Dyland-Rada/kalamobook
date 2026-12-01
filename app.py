@@ -3488,6 +3488,43 @@ async def recepciones_pendientes(
         recepciones.pendientes, proveedor, limit))
 
 
+@app.post("/api/v1/pedidos/previsualizar", tags=["Pedidos"])
+async def pedidos_previsualizar(payload: dict = Body(...)):
+    """
+    Arma un fichero de PEDIDO v07 y lo devuelve. NO envia nada a nadie.
+
+    Para ver como queda antes de que exista el envio de verdad, y para
+    ensenarselo al proveedor si pide una muestra. Cuerpo esperado:
+
+        {"pedido": {"codigo": "KB0001", "tipo": "N"},
+         "lineas": [{"isbn": "...", "titulo": "...", "cantidad": 1,
+                     "precio_con_iva": 12.45, "origen": "C"}],
+         "emisor":  {"codigo_sinli": "LIB12345", "email": "...", "nombre": "..."},
+         "destino": {"codigo_sinli": "LIB00354", "email": "...", "nombre": "..."},
+         "transmision": 1}
+    """
+    import pedidos_sinli
+    try:
+        r = pedidos_sinli.construir(
+            payload.get("pedido") or {},
+            payload.get("lineas") or [],
+            payload.get("emisor") or {},
+            payload.get("destino") or {},
+            int(payload.get("transmision") or 1),
+        )
+    except pedidos_sinli.PedidoInvalido as e:
+        return JSONResponse(status_code=400, content={
+            "status": "error", "message": str(e)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
+    r.pop("bytes", None)
+    r["lineas"] = r["contenido"].split("\r\n")[:-1]
+    r["status"] = "ok"
+    r["enviado"] = False
+    return JSONResponse(content=r)
+
+
 # ─── Admin: schema info + forzar migraciones sin redeploy ────────────
 
 @app.get("/api/v1/admin/schema-info", tags=["Admin"])
