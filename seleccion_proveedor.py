@@ -34,9 +34,13 @@ Tres cosas que parecen obvias y no lo son:
    Por eso el orden no se deduce, se decide. El acta del 26/11/2026 dice
    "priorizar los proveedores directos frente a AZ, debido a sus mejores
    condiciones comerciales" y "utilizar AZ como ultima alternativa", asi
-   que eso es lo que se aplica mientras el panel no mande otra cosa. El
-   orden ENTRE los directos no esta escrito en ningun sitio: ahi desempata
-   la frescura, y es una pregunta abierta para negocio.
+   que eso es lo que se aplica mientras el panel no mande otra cosa.
+
+   El orden ENTRE los directos es indiferente para negocio (confirmado el
+   01/12/2026), asi que ahi desempata la frescura del dato: a igualdad de
+   condiciones comerciales, mejor comprarle a quien nos dijo hace una hora
+   que lo tiene que a quien nos lo dijo hace tres dias. Es un criterio de
+   calidad del dato, no comercial, y por eso puede decidirlo el codigo.
 """
 import time
 from datetime import datetime
@@ -48,11 +52,10 @@ import panel_disponibilidad
 # manda cantidades de verdad. Un proveedor binario da exactamente 1,00.
 RATIO_CANTIDADES = 1.05
 
-# Orden de negocio, el que mande el panel. Vacio = no hay orden explicito y
-# se aplica la regla del acta del 26/11/2026: los directos primero por sus
-# mejores condiciones comerciales y AZETA como ultima alternativa. El orden
-# ENTRE los directos no esta escrito en ninguna parte y sigue pendiente de
-# decidir; mientras tanto desempata la frescura del dato.
+# Orden de negocio, el que mande el panel. Vacio es lo normal y no es una
+# configuracion a medias: la regla del acta (directos primero, AZETA el
+# ultimo) mas el desempate por frescura ya dan un orden completo, y entre
+# los directos negocio ha dicho que le da igual cual salga.
 PREFERENCIA: list[str] = []
 
 # "Utilizar AZ como ultima alternativa" (acta del 26/11/2026). Va aqui y no
@@ -216,7 +219,8 @@ def _orden(c: dict, preferencia: list[str]) -> tuple:
     2. Los proveedores directos antes que AZETA, que es la ultima
        alternativa por tener peores condiciones comerciales.
     3. Quien confirma la cantidad antes que quien solo dice tener el libro.
-    4. El dato mas fresco.
+    4. El dato mas fresco. Entre directos esto es lo que decide, porque a
+       negocio le da igual cual de ellos salga.
     5. A igualdad, mas stock.
 
     El 3 va por debajo del 2 a proposito, y tiene coste: AZETA es el unico
@@ -281,11 +285,6 @@ def elegir(isbn: str, unidades: int = 1, preferencia: list[str] | None = None,
             f"{elegido['nombre']} va con retraso: su ultimo fichero es de "
             f"hace {elegido['horas']} horas y su corte son "
             f"{elegido['corte_dias']} dias.")
-    if elegido and not pref:
-        avisos.append(
-            "Sin orden configurado en el panel: se ha aplicado la regla del "
-            "acta (directos primero, AZETA la ultima alternativa) y entre "
-            "los directos ha desempatado la frescura del dato.")
     if costes.get(isbn) and elegido and elegido["proveedor_email"] not in MINIMO_NETO:
         avisos.append(
             "Solo conocemos el coste de AZETA; no se ha podido comparar con "
