@@ -3541,6 +3541,24 @@ async def compras_proveedor(
         seleccion_proveedor.elegir, isbn, unidades, None, exigir_fresco))
 
 
+@app.get("/api/v1/compras/stock-compartido", tags=["Compras"])
+async def compras_stock_compartido(
+    minimo: int = Query(3, ge=2, le=16),
+    limit: int = Query(200, ge=1, le=5000),
+):
+    """
+    Que libros tiene mas de un proveedor y en que combinaciones. Es el
+    trabajo previo que pide el acta y dice cuanto importa el orden de
+    prioridad: donde solo hay un proveedor, no hay nada que ordenar.
+
+    Consulta pesada (recorre libros_proveedor entera), no para refrescar
+    en bucle.
+    """
+    import seleccion_proveedor
+    return JSONResponse(content=await asyncio.to_thread(
+        seleccion_proveedor.stock_compartido, minimo, limit))
+
+
 @app.post("/api/v1/compras/plan", tags=["Compras"])
 async def compras_plan(payload: dict = Body(...)):
     """

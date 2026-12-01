@@ -29,9 +29,14 @@ Tres cosas que parecen obvias y no lo son:
 3. No se puede elegir por precio. El precio del libro es fijo por ley
    (Ley 10/2007): el PVP es el mismo en todos. Lo que cambia es el
    descuento comercial y de eso solo tenemos el de AZETA, que llega por su
-   feed de SFTP. Ordenar por precio_con_iva seria ordenar por ruido. Hasta
-   que haya descuento por proveedor, el orden lo manda PREFERENCIA, que es
-   una decision de negocio: se configura, no se deduce.
+   feed de SFTP. Ordenar por precio_con_iva seria ordenar por ruido.
+
+   Por eso el orden no se deduce, se decide. El acta del 26/11/2026 dice
+   "priorizar los proveedores directos frente a AZ, debido a sus mejores
+   condiciones comerciales" y "utilizar AZ como ultima alternativa", asi
+   que eso es lo que se aplica mientras el panel no mande otra cosa. El
+   orden ENTRE los directos no esta escrito en ningun sitio: ahi desempata
+   la frescura, y es una pregunta abierta para negocio.
 """
 import time
 from datetime import datetime
@@ -43,10 +48,18 @@ import panel_disponibilidad
 # manda cantidades de verdad. Un proveedor binario da exactamente 1,00.
 RATIO_CANTIDADES = 1.05
 
-# Orden de negocio. Vacio = no hay preferencia y manda la frescura. Se
-# rellena desde el panel; aqui no se inventa ninguna porque elegir
-# proveedor es una decision comercial, no tecnica.
+# Orden de negocio, el que mande el panel. Vacio = no hay orden explicito y
+# se aplica la regla del acta del 26/11/2026: los directos primero por sus
+# mejores condiciones comerciales y AZETA como ultima alternativa. El orden
+# ENTRE los directos no esta escrito en ninguna parte y sigue pendiente de
+# decidir; mientras tanto desempata la frescura del dato.
 PREFERENCIA: list[str] = []
+
+# "Utilizar AZ como ultima alternativa" (acta del 26/11/2026). Va aqui y no
+# en PREFERENCIA porque no es un orden configurable mas: es una regla de
+# negocio sobre quien NO debe ganar mientras haya otro. Una PREFERENCIA
+# explicita la pisa, para poder forzar lo contrario desde el panel.
+ULTIMA_ALTERNATIVA = {"info@azetadistribuciones.es"}
 
 # Minimo para que un pedido salga, en euros netos. AZETA: 150 € o 4,50 € de
 # recargo por forzarlo, y eso ultimo se pide a mano desde su web.
@@ -197,15 +210,26 @@ def _valorar(fila: dict, est: dict, unidades: int,
 
 def _orden(c: dict, preferencia: list[str]) -> tuple:
     """
-    Preferencia explicita primero; luego quien confirma la cantidad frente a
-    quien solo dice tenerlo; luego el dato mas fresco; y a igualdad, mas
-    stock.
+    El orden que pide el acta del 26/11/2026:
+
+    1. La preferencia configurada en el panel, si la hay.
+    2. Los proveedores directos antes que AZETA, que es la ultima
+       alternativa por tener peores condiciones comerciales.
+    3. Quien confirma la cantidad antes que quien solo dice tener el libro.
+    4. El dato mas fresco.
+    5. A igualdad, mas stock.
+
+    El 3 va por debajo del 2 a proposito, y tiene coste: AZETA es el unico
+    que confirma cantidades de verdad, asi que respetar el acta significa
+    comprar casi siempre a quien no las confirma. Es lo que el negocio ha
+    decidido y el aviso lo deja escrito en cada linea.
     """
     try:
         pref = preferencia.index(c["proveedor_email"])
     except ValueError:
         pref = len(preferencia)
     return (pref,
+            1 if c["proveedor_email"] in ULTIMA_ALTERNATIVA else 0,
             0 if c["cantidad_confirmada"] else 1,
             c["horas"] if c["horas"] is not None else 9e9,
             -c["stock_disponible"])
@@ -259,8 +283,9 @@ def elegir(isbn: str, unidades: int = 1, preferencia: list[str] | None = None,
             f"{elegido['corte_dias']} dias.")
     if elegido and not pref:
         avisos.append(
-            "No hay orden de preferencia configurado: se ha elegido por "
-            "frescura del dato, no por condiciones comerciales.")
+            "Sin orden configurado en el panel: se ha aplicado la regla del "
+            "acta (directos primero, AZETA la ultima alternativa) y entre "
+            "los directos ha desempatado la frescura del dato.")
     if costes.get(isbn) and elegido and elegido["proveedor_email"] not in MINIMO_NETO:
         avisos.append(
             "Solo conocemos el coste de AZETA; no se ha podido comparar con "
@@ -276,6 +301,80 @@ def elegir(isbn: str, unidades: int = 1, preferencia: list[str] | None = None,
         "avisos": avisos,
         "sin_salida": elegido is None,
     }
+
+
+def stock_compartido(minimo: int = 3, limit: int = 200) -> dict:
+    """
+    El trabajo previo que pide el acta: cuantos libros tiene cada numero de
+    proveedores, que combinaciones se repiten mas y una muestra de los que
+    comparten tres o mas.
+
+    Sirve para calibrar cuanto importa de verdad el orden de prioridad: si
+    la mayoria de los libros los tiene uno solo, no hay nada que ordenar.
+    Es una consulta pesada, recorre las ~733.000 filas de libros_proveedor,
+    asi que no vale para pintarla en bucle.
+    """
+    minimo = max(2, int(minimo or 3))
+    limit = max(1, min(int(limit or 200), 5000))
+    conn = db.get_connection()
+    cur = conn.cursor()
+    try:
+        db.execute_query(cur, """
+            SELECT n, COUNT(*) FROM (
+                SELECT isbn, COUNT(*) AS n
+                FROM libros_proveedor WHERE stock_disponible > 0
+                GROUP BY isbn) t
+            GROUP BY n ORDER BY n
+        """)
+        reparto = [{"proveedores": int(r[0]), "libros": int(r[1])}
+                   for r in cur.fetchall()]
+        total = sum(r["libros"] for r in reparto)
+        compartidos = sum(r["libros"] for r in reparto
+                          if r["proveedores"] >= minimo)
+
+        db.execute_query(cur, f"""
+            SELECT combinacion, COUNT(*) FROM (
+                SELECT isbn, STRING_AGG(proveedor_email, ', '
+                       ORDER BY proveedor_email) AS combinacion,
+                       COUNT(*) AS n
+                FROM libros_proveedor WHERE stock_disponible > 0
+                GROUP BY isbn) t
+            WHERE n >= {minimo}
+            GROUP BY combinacion ORDER BY 2 DESC LIMIT {limit}
+        """)
+        combinaciones = [{"proveedores": r[0], "libros": int(r[1])}
+                         for r in cur.fetchall()]
+
+        db.execute_query(cur, f"""
+            SELECT isbn, STRING_AGG(proveedor_email, ', '
+                   ORDER BY proveedor_email), COUNT(*)
+            FROM libros_proveedor WHERE stock_disponible > 0
+            GROUP BY isbn HAVING COUNT(*) >= {minimo}
+            ORDER BY COUNT(*) DESC, isbn LIMIT {limit}
+        """)
+        muestra = [{"isbn": r[0], "proveedores": r[1], "cuantos": int(r[2])}
+                   for r in cur.fetchall()]
+
+        return {
+            "generado_en": datetime.now().isoformat(),
+            "minimo": minimo,
+            "reparto": reparto,
+            "totales": {
+                "libros_con_stock": total,
+                "un_solo_proveedor": next(
+                    (r["libros"] for r in reparto if r["proveedores"] == 1), 0),
+                f"con_{minimo}_o_mas": compartidos,
+                "pct_compartidos": round(compartidos * 100.0 / total, 1)
+                if total else 0.0,
+            },
+            "combinaciones_frecuentes": combinaciones,
+            "muestra": muestra,
+        }
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def elegir_lote(lineas: list[dict], preferencia: list[str] | None = None,
