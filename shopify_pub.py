@@ -302,7 +302,14 @@ _JOIN_PRECIO = """
 # "sin portada" de Casa del Libro no cuenta como portada. Si contara, el
 # libro pasaria el filtro y saldria a la tienda con el cartel de "sin
 # imagen" puesto de cubierta, que es peor que no publicarlo todavia.
-_RE_RELLENO = r"/defecto[0-9]*\.(jpg|jpeg|png|gif|webp)([?#]|$)"
+#
+# Sin interrogantes a proposito. db.execute_query traduce '?' a '%s' en todo
+# el texto de la consulta, literales de cadena incluidos, asi que un '?'
+# dentro de esta expresion se convertia en un parametro que nadie rellena y
+# psycopg2 cortaba con "IndexError: tuple index out of range". Por eso el
+# final de la URL se escribe como "lo que no sea letra ni numero", que cubre
+# el '?' de la query y el '#' del ancla sin escribir ninguno de los dos.
+_RE_RELLENO = r"/defecto[0-9]*\.(jpg|jpeg|png|gif|webp)([^a-z0-9]|$)"
 
 
 def _sin_relleno(col: str) -> str:
