@@ -801,8 +801,10 @@ def reparar_publicados(dry_run: bool = True, limite: int | None = None,
                           f"({time.monotonic() - t0:.0f}s)", flush=True)
             except Exception as e:
                 job["fallidos"] += 1
+                # 400 y no 130: el primer intento fallo por un campo mal y el
+                # mensaje de Shopify venia cortado justo donde decia cual.
                 if len(job["errors"]) < 40:
-                    job["errors"].append(f"{fila['Handle']}: {str(e)[:130]}")
+                    job["errors"].append(f"{fila['Handle']}: {str(e)[:400]}")
         if job["status"] == "running":
             job["status"] = "completed"
         job["stage"] = "done"

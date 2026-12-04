@@ -273,7 +273,10 @@ def guardar_producto(fila: dict, canal_ids: list[str] | None = None,
         variante["compareAtPrice"] = comparado
     if barcode:
         variante["sku"] = barcode
-        variante["barcodes"] = [{"type": "ISBN", "value": barcode}]
+        # Singular, porque hablamos con la API 2026-07. En 2026-10 pasa a ser
+        # `barcodes`, una lista de {type, value}; si se sube VERSION hay que
+        # cambiarlo aqui o Shopify rechaza la variable entera.
+        variante["barcode"] = barcode
 
     entrada: dict = {
         "title": fila["Title"],
