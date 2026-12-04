@@ -846,6 +846,62 @@ def reparar_publicados(dry_run: bool = True, limite: int | None = None,
     return job
 
 
+def portadas_resumen() -> dict:
+    """
+    Cuantos libros publicados se pueden vender y a cuantos les falta la
+    portada.
+
+    "Disponible" es lo mismo que en el resto del sistema: que algun proveedor
+    nos diga que tiene existencias. No es lo que Shopify ensena como
+    comprable -eso depende de que el inventario haya llegado a la tienda-, y
+    las dos cifras pueden no coincidir.
+
+    Shopify no sirve para esto: productsCount se planta en 10.000 y responde
+    "al menos", asi que a partir de ahi solo lo sabe la base de datos.
+    """
+    ensure_schema()
+    conn = db.get_connection()
+    cur = conn.cursor()
+    try:
+        db.execute_query(cur, f"""
+            SELECT
+              COUNT(*)                                        AS publicados,
+              COUNT(*) FILTER (WHERE con_stock)               AS disponibles,
+              COUNT(*) FILTER (WHERE sin_portada)             AS sin_portada,
+              COUNT(*) FILTER (WHERE con_stock AND sin_portada)
+                                                              AS disponibles_sin_portada,
+              COUNT(*) FILTER (WHERE con_stock AND sin_precio)
+                                                              AS disponibles_sin_precio
+            FROM (
+              SELECT
+                NULLIF(s.image_src, '') IS NULL AS sin_portada,
+                COALESCE(NULLIF(s.variant_price, '')::numeric, 0) < 2.90 AS sin_precio,
+                EXISTS (
+                  SELECT 1 FROM libros_proveedor lp
+                  WHERE lp.isbn = s.handle AND lp.stock_disponible > 0
+                ) AS con_stock
+              FROM {TABLA} s
+              WHERE s.estado = 'publicado'
+            ) t
+        """)
+        f = cur.fetchone()
+        pub, disp, sin_p, disp_sin_p, disp_sin_precio = (int(x) for x in f)
+        return {
+            "status": "ok",
+            "generado_en": datetime.now().isoformat(),
+            "publicados": pub,
+            "disponibles": disp,
+            "agotados": pub - disp,
+            "sin_portada": sin_p,
+            "disponibles_sin_portada": disp_sin_p,
+            "disponibles_con_portada": disp - disp_sin_p,
+            "disponibles_sin_precio": disp_sin_precio,
+            "pct_disponibles_sin_portada": round(100.0 * disp_sin_p / disp, 2) if disp else 0.0,
+        }
+    finally:
+        conn.close()
+
+
 def portadas_de_relleno(dry_run: bool = True, a_borrador: bool = True,
                         limite: int | None = None) -> dict:
     """

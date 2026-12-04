@@ -5935,6 +5935,16 @@ async def shopify_reparar(
     return JSONResponse(content={"status": "started", "accion": "reparar"})
 
 
+@app.get("/api/v1/shopify/portadas/resumen", tags=["Shopify"])
+async def shopify_portadas_resumen():
+    """
+    Cuantos libros publicados tienen existencias y a cuantos de esos les
+    falta la portada.
+    """
+    import shopify_pub as sp
+    return JSONResponse(content=sp.portadas_resumen())
+
+
 @app.post("/api/v1/shopify/portadas-de-relleno", tags=["Shopify"])
 async def shopify_portadas_de_relleno(
     limite: int | None = Query(None, ge=1),
