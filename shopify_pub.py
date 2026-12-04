@@ -312,6 +312,11 @@ _JOIN_PRECIO = """
 _RE_RELLENO = r"/defecto[0-9]*\.(jpg|jpeg|png|gif|webp)([^a-z0-9]|$)"
 
 
+# El dia que productCreate empezo a publicar libros a medias. Separa lo que
+# rompimos nosotros de lo que ya venia roto de la epoca del XLSX.
+CORTE_AVERIA = "2026-11-27"
+
+
 def _sin_relleno(col: str) -> str:
     return f"NULLIF(CASE WHEN {col} ~* '{_RE_RELLENO}' THEN '' ELSE {col} END, '')"
 
@@ -878,6 +883,16 @@ def portadas_de_relleno(dry_run: bool = True, a_borrador: bool = True,
                   f"AND image_src ~* '{_RE_RELLENO}'")
         db.execute_query(cur, f"SELECT COUNT(*) FROM {TABLA} {filtro}")
         job["encontradas"] = int(cur.fetchone()[0])
+
+        # Cuantas son de la averia de productCreate y cuantas venian de antes,
+        # de la epoca del XLSX. Importa para saber que arreglamos nosotros y
+        # que llevaba meses puesto.
+        db.execute_query(cur, f"""
+            SELECT COUNT(*) FROM {TABLA} {filtro}
+              AND cargado_en >= '{CORTE_AVERIA}'
+        """)
+        job["de_la_averia"] = int(cur.fetchone()[0])
+        job["anteriores"] = job["encontradas"] - job["de_la_averia"]
 
         tope = limite or job["encontradas"]
         db.execute_query(cur, f"""

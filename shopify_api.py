@@ -246,12 +246,22 @@ def guardar_producto(fila: dict, canal_ids: list[str] | None = None,
     listas de productSet se reemplazan enteras, asi que reenviarla le añade
     una segunda copia.
     """
+    from shopify_ficha import es_portada_de_relleno
+
     tags = [t.strip() for t in str(fila.get("Tags") or "").split(",") if t.strip()]
     barcode = str(fila.get("Variant Barcode") or fila.get("Variant SKU") or "").strip()
     precio = _dinero(fila.get("Variant Price"))
     comparado = _dinero(fila.get("Variant Compare At Price"))
     peso = _gramos(fila.get("Variant Grams"))
     imagen = str(fila.get("Image Src") or "").strip()
+    if es_portada_de_relleno(imagen):
+        # La generica de "sin portada" del proveedor no se sube nunca, venga
+        # de donde venga. Tiene que estar aqui y no solo en el filtro de
+        # candidatos: reparar reenvia fichas escritas antes de que existiera
+        # ese filtro, y algunas la llevan guardada. Sin esto la reparacion
+        # volvia a colgar en la tienda una imagen que no es nuestra, y de
+        # paso la dejaba en la biblioteca de ficheros de la cuenta.
+        imagen = ""
 
     inventario: dict = {"tracked": True, "requiresShipping": True}
     if barcode:
