@@ -188,13 +188,94 @@ def exportar_handles(espera_s: int = 10, maximo_min: int = 40) -> list[dict]:
 
 
 # ─── Escritura ───────────────────────────────────────────────────────
-def crear_producto(fila: dict, canal_ids: list[str] | None = None) -> dict:
+_GUARDAR_PRODUCTO = """
+mutation guardar($identifier: ProductSetIdentifiers!, $input: ProductSetInput!) {
+  productSet(identifier: $identifier, input: $input, synchronous: true) {
+    product { id handle }
+    userErrors { field message }
+  }
+}
+"""
+
+_PUBLICAR_EN_CANALES = """
+mutation publicar($id: ID!, $input: [PublicationInput!]!) {
+  publishablePublish(id: $id, input: $input) {
+    userErrors { field message }
+  }
+}
+"""
+
+
+def _dinero(valor) -> str | None:
+    """Devuelve None cuando no hay precio, que es como se omite el campo."""
+    try:
+        n = float(str(valor).replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+    return f"{n:.2f}" if n > 0 else None
+
+
+def _gramos(valor) -> float | None:
+    try:
+        n = float(str(valor).replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def guardar_producto(fila: dict, canal_ids: list[str] | None = None,
+                     incluir_imagen: bool = True) -> dict:
     """
-    Crea un producto a partir de una fila Matrixify (las 23 columnas).
-    Devuelve {id, handle}. NO toca stock: el inventario va por su camino.
+    Crea o repara un producto desde una fila Matrixify (las 23 columnas).
+
+    Es un upsert por handle: si el libro ya esta en la tienda le completa lo
+    que le falte, y si no esta lo crea entero. Por eso sirve igual para el
+    alta diaria que para reparar lo que salio a medias.
+
+    Manda la fila COMPLETA. La version anterior usaba productCreate, cuyo
+    input no admite ni variantes ni ficheros: de las 23 columnas salian 8 y
+    las otras 15 se quedaban en nuestra tabla. Los 7.196 libros publicados
+    entre el 27/11 y el 04/12 nacieron asi, a 0,00 EUR, sin portada y sin SKU
+    con el que enganchar el inventario, y ninguno se arreglaba solo.
+
+    El stock NO se toca: va por su camino (shopify_stock). Aqui solo se deja
+    el SKU y el codigo de barras para que ese camino pueda enlazar.
+
+    `incluir_imagen=False` al reparar un libro que YA tiene portada: las
+    listas de productSet se reemplazan enteras, asi que reenviarla le añade
+    una segunda copia.
     """
     tags = [t.strip() for t in str(fila.get("Tags") or "").split(",") if t.strip()]
-    entrada = {
+    barcode = str(fila.get("Variant Barcode") or fila.get("Variant SKU") or "").strip()
+    precio = _dinero(fila.get("Variant Price"))
+    comparado = _dinero(fila.get("Variant Compare At Price"))
+    peso = _gramos(fila.get("Variant Grams"))
+    imagen = str(fila.get("Image Src") or "").strip()
+
+    inventario: dict = {"tracked": True, "requiresShipping": True}
+    if barcode:
+        inventario["sku"] = barcode
+    if peso:
+        inventario["measurement"] = {"weight": {"unit": "GRAMS", "value": peso}}
+
+    # optionValues es obligatorio y es lo que casa con la variante que ya
+    # existe: Shopify llama "Default Title" a la unica variante de un
+    # producto sin opciones. Sin esto, reparar crearia una segunda.
+    variante: dict = {
+        "optionValues": [{"optionName": "Title", "name": "Default Title"}],
+        "inventoryPolicy": "DENY",
+        "taxable": True,
+        "inventoryItem": inventario,
+    }
+    if precio:
+        variante["price"] = precio
+    if comparado:
+        variante["compareAtPrice"] = comparado
+    if barcode:
+        variante["sku"] = barcode
+        variante["barcodes"] = [{"type": "ISBN", "value": barcode}]
+
+    entrada: dict = {
         "title": fila["Title"],
         "handle": fila["Handle"],
         "descriptionHtml": fila.get("Body HTML") or "",
@@ -205,20 +286,52 @@ def crear_producto(fila: dict, canal_ids: list[str] | None = None) -> dict:
                   else "DRAFT",
         "seo": {"title": fila.get("SEO Title") or "",
                 "description": fila.get("SEO Description") or ""},
+        "productOptions": [{"name": "Title", "values": [{"name": "Default Title"}]}],
+        "variants": [variante],
     }
-    if canal_ids:
-        entrada["productPublications"] = [{"publicationId": c} for c in canal_ids]
-    d = graphql("""
-        mutation crear($input: ProductInput!) {
-          productCreate(input: $input) {
-            product { id handle }
-            userErrors { field message }
-          }
-        }""", {"input": entrada})
-    res = d["productCreate"]
+
+    if imagen and incluir_imagen:
+        entrada["files"] = [{
+            "originalSource": imagen,
+            "contentType": "IMAGE",
+            "alt": fila.get("Image Alt Text") or fila["Title"],
+        }]
+
+    campos = []
+    autor = str(fila.get("Metafield: custom.autor [single_line_text_field]") or "").strip()
+    anio = str(fila.get("Metafield: custom.anio_publicacion [number_integer]") or "").strip()
+    if autor:
+        campos.append({"namespace": "custom", "key": "autor",
+                       "type": "single_line_text_field", "value": autor})
+    if anio.isdigit():
+        campos.append({"namespace": "custom", "key": "anio_publicacion",
+                       "type": "number_integer", "value": anio})
+    if campos:
+        entrada["metafields"] = campos
+
+    d = graphql(_GUARDAR_PRODUCTO,
+                {"identifier": {"handle": fila["Handle"]}, "input": entrada})
+    res = d["productSet"]
     if res["userErrors"]:
         raise ShopifyError(f"{fila['Handle']}: {res['userErrors']}")
-    return {"id": res["product"]["id"], "handle": res["product"]["handle"]}
+    producto = res["product"]
+
+    # productSet no publica en canales, que productCreate si hacia. Va aparte.
+    if canal_ids:
+        p = graphql(_PUBLICAR_EN_CANALES, {
+            "id": producto["id"],
+            "input": [{"publicationId": c} for c in canal_ids],
+        })
+        errores = p["publishablePublish"]["userErrors"]
+        if errores:
+            raise ShopifyError(f"{fila['Handle']} al publicar en canales: {errores}")
+
+    return {"id": producto["id"], "handle": producto["handle"]}
+
+
+def crear_producto(fila: dict, canal_ids: list[str] | None = None) -> dict:
+    """Nombre de antes, para no tocar quien ya llamaba aqui."""
+    return guardar_producto(fila, canal_ids)
 
 
 # ─── Escritura masiva ────────────────────────────────────────────────

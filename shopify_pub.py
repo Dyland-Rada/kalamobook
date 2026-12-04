@@ -89,6 +89,9 @@ _DDL = f"""
 """
 _INDICES = (
     f"CREATE INDEX IF NOT EXISTS {TABLA}_estado_idx ON {TABLA} (estado)",
+    # Para no volver a reparar lo ya reparado: reenviar la portada a un libro
+    # que ya la tiene le añadiria una segunda copia.
+    f"ALTER TABLE {TABLA} ADD COLUMN IF NOT EXISTS reparado_en TIMESTAMP",
 )
 
 _schema_ok = False
@@ -717,6 +720,102 @@ def publicar(limite: int | None = None, dry_run: bool = True,
         if not dry_run:
             _audit("publicar",
                    f"Publicados en Shopify {job['publicados']:,} productos "
+                   f"({job['fallidos']} fallidos, {job['elapsed_s']}s)", job,
+                   error=(job["status"] == "error" or job["fallidos"] > 0))
+    return job
+
+
+def reparar_publicados(dry_run: bool = True, limite: int | None = None,
+                       desde: str = "2026-11-27",
+                       canal_online: bool = True) -> dict:
+    """
+    Completa los libros que se publicaron a medias.
+
+    Entre el 27/11 y el 04/12 el cron subio 7.196 libros con productCreate,
+    que de las 23 columnas solo mandaba 8: salieron a 0,00 EUR, sin portada,
+    sin SKU y sin autor ni año. La ficha entera sigue aqui, asi que no hay
+    que borrarlos ni regenerarlos: basta reenviarla con productSet, que es un
+    upsert por handle.
+
+    `desde` acota por cargado_en al tramo que sabemos roto. Ampliarlo a lo
+    subido con Matrixify no haria falta -aquello si llevaba las 23 columnas- y
+    ademas les duplicaria la portada.
+
+    Empezar SIEMPRE con dry_run=True.
+    """
+    global _job
+    import shopify_api as sa
+
+    ensure_schema()
+    _job = {
+        "status": "running", "accion": "reparar", "dry_run": dry_run,
+        "started_at": datetime.now().isoformat(), "stage": "leyendo fichas",
+        "pendientes": 0, "reparados": 0, "fallidos": 0, "errors": [],
+        "elapsed_s": 0,
+    }
+    job = _job
+    t0 = time.monotonic()
+    conn = db.get_connection()
+    cur = conn.cursor()
+    try:
+        filtro = (f"WHERE estado = 'publicado' AND reparado_en IS NULL "
+                  f"AND cargado_en >= '{desde}'")
+        db.execute_query(cur, f"SELECT COUNT(*) FROM {TABLA} {filtro}")
+        job["pendientes"] = int(cur.fetchone()[0])
+
+        tope = limite or job["pendientes"]
+        db.execute_query(cur, f"""
+            SELECT {", ".join(d for _, d in COLUMNAS)}
+            FROM {TABLA} {filtro} ORDER BY cargado_en LIMIT {tope}
+        """)
+        filas = [dict(zip(CABECERAS, r)) for r in cur.fetchall()]
+        job["a_reparar"] = len(filas)
+
+        if dry_run:
+            job["muestra"] = [{"handle": f["Handle"], "title": f["Title"],
+                               "precio": f["Variant Price"],
+                               "imagen": bool(f["Image Src"])} for f in filas[:20]]
+            job["stage"] = "dry_run_done"
+            job["status"] = "completed"
+            return job
+
+        canales_ids = []
+        if canal_online:
+            for c in sa.canales():
+                if c["nombre"] in ("Online Store", "Shop"):
+                    canales_ids.append(f"gid://shopify/Publication/{c['id']}")
+
+        job["stage"] = "reparando"
+        for fila in filas:
+            if job["status"] != "running":
+                break
+            try:
+                sa.guardar_producto(fila, canales_ids or None)
+                db.execute_query(cur, f"""
+                    UPDATE {TABLA} SET reparado_en = NOW() WHERE handle = ?
+                """, (fila["Handle"],))
+                conn.commit()
+                job["reparados"] += 1
+                if job["reparados"] % 50 == 0:
+                    print(f"[ShopifyPub] reparados {job['reparados']}/{len(filas)} "
+                          f"({time.monotonic() - t0:.0f}s)", flush=True)
+            except Exception as e:
+                job["fallidos"] += 1
+                if len(job["errors"]) < 40:
+                    job["errors"].append(f"{fila['Handle']}: {str(e)[:130]}")
+        if job["status"] == "running":
+            job["status"] = "completed"
+        job["stage"] = "done"
+    except Exception as e:
+        job["status"] = "error"
+        job["errors"].append(f"{type(e).__name__}: {e}"[:300])
+        print(f"[ShopifyPub] reparar FAIL: {e!r}")
+    finally:
+        conn.close()
+        job["elapsed_s"] = round(time.monotonic() - t0, 1)
+        if not dry_run:
+            _audit("reparar",
+                   f"Reparados en Shopify {job['reparados']:,} productos "
                    f"({job['fallidos']} fallidos, {job['elapsed_s']}s)", job,
                    error=(job["status"] == "error" or job["fallidos"] > 0))
     return job

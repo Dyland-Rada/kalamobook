@@ -5897,6 +5897,28 @@ async def shopify_publicar(
     return JSONResponse(content={"status": "started", "accion": "publicar"})
 
 
+@app.post("/api/v1/shopify/reparar", tags=["Shopify"])
+async def shopify_reparar(
+    limite: int | None = Query(None, ge=1),
+    desde: str = Query("2026-11-27", description="Desde que cargado_en reparar"),
+    dry_run: bool = Query(True, description="True = solo decir que repararia"),
+):
+    """
+    Completa los libros que se publicaron a medias: precio, portada, SKU,
+    peso y metafields. No los borra ni los regenera, reenvia la ficha que ya
+    teniamos. Empezar con dry_run, y la primera de verdad con limite bajo.
+    """
+    import shopify_pub as sp
+    if sp.get_status().get("status") == "running":
+        return JSONResponse(status_code=409, content={
+            "status": "error", "message": "Ya hay un job de Shopify corriendo."})
+    if dry_run:
+        return JSONResponse(content=sp.reparar_publicados(
+            dry_run=True, limite=limite, desde=desde))
+    _shopify_en_hilo(sp.reparar_publicados, False, limite, desde)
+    return JSONResponse(content={"status": "started", "accion": "reparar"})
+
+
 @app.post("/api/v1/shopify/exportar", tags=["Shopify"])
 async def shopify_exportar(estado: str = Query("generado")):
     """Escribe el XLSX Matrixify de las fichas en ese estado."""
