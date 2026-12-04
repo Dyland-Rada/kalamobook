@@ -376,6 +376,65 @@ def stock_compartido(minimo: int = 3, limit: int = 200) -> dict:
             pass
 
 
+def matriz_proveedores() -> dict:
+    """
+    Cuantos titulos tiene cada proveedor en comun con cada otro.
+
+    La diagonal es su catalogo con stock; fuera de ella, los libros que los
+    dos tienen a la vez. Es lo que dice de verdad a quien se le puede quitar
+    un pedido: dos que comparten mucho compiten por el mismo libro, y uno que
+    no comparte con nadie es insustituible y conviene no enfadarlo.
+
+    Pesada -cruza libros_proveedor consigo misma-, pensada para cachear. Los
+    pares salen una sola vez, con a < b, y el porcentaje se calcula sobre el
+    mas pequeño de los dos: compartir 4.000 titulos significa cosas muy
+    distintas segun si el otro tiene 5.000 o 400.000.
+    """
+    est = _estado_proveedores()
+    conn = db.get_connection()
+    cur = conn.cursor()
+    try:
+        db.execute_query(cur, """
+            SELECT proveedor_email, COUNT(DISTINCT isbn)
+            FROM libros_proveedor WHERE stock_disponible > 0
+            GROUP BY proveedor_email ORDER BY 2 DESC
+        """)
+        propios = [(r[0], int(r[1])) for r in cur.fetchall()]
+        total = {e: n for e, n in propios}
+
+        db.execute_query(cur, """
+            SELECT a.proveedor_email, b.proveedor_email, COUNT(DISTINCT a.isbn)
+            FROM libros_proveedor a
+            JOIN libros_proveedor b
+              ON a.isbn = b.isbn AND a.proveedor_email < b.proveedor_email
+            WHERE a.stock_disponible > 0 AND b.stock_disponible > 0
+            GROUP BY 1, 2
+        """)
+        pares = []
+        for a, b, n in cur.fetchall():
+            n = int(n)
+            menor = min(total.get(a, 0), total.get(b, 0)) or 1
+            pares.append({"a": a, "b": b, "libros": n,
+                          "pct_del_menor": round(n * 100.0 / menor, 1)})
+
+        return {
+            "generado_en": datetime.now().isoformat(),
+            "proveedores": [
+                {"email": e,
+                 "nombre": (est.get(e) or {}).get("nombre") or e.split("@")[0],
+                 "libros": n,
+                 "activo": (est.get(e) or {}).get("activo", True)}
+                for e, n in propios
+            ],
+            "pares": sorted(pares, key=lambda p: -p["libros"]),
+        }
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def elegir_lote(lineas: list[dict], preferencia: list[str] | None = None,
                 exigir_fresco: bool = False, forzar: bool = False) -> dict:
     """

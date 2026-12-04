@@ -3559,6 +3559,22 @@ async def compras_stock_compartido(
         seleccion_proveedor.stock_compartido, minimo, limit))
 
 
+@app.get("/api/v1/compras/matriz-proveedores", tags=["Compras"])
+async def compras_matriz_proveedores():
+    """
+    Cuantos titulos comparte cada proveedor con cada otro.
+
+    Dice a quien se le puede quitar un pedido sin quedarse sin el libro: los
+    que comparten mucho compiten por el mismo titulo, y el que no comparte
+    con nadie es insustituible.
+
+    Consulta pesada (cruza libros_proveedor consigo misma), para cachear.
+    """
+    import seleccion_proveedor
+    return JSONResponse(content=await asyncio.to_thread(
+        seleccion_proveedor.matriz_proveedores))
+
+
 @app.post("/api/v1/compras/plan", tags=["Compras"])
 async def compras_plan(payload: dict = Body(...)):
     """
