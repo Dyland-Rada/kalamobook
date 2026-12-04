@@ -191,8 +191,20 @@ def precio_web(d: dict) -> float | None:
     return pricing_engine.web_price(float(crudo)) if crudo else None
 
 
+# Casa del Libro sirve una imagen generica -defecto1.jpg, defecto2.jpg...-
+# cuando no tiene la cubierta del libro. No es una portada: es su cartel de
+# "sin imagen". Subirla queda peor que no subir nada, porque en la tienda
+# parece descuido nuestro en vez de un dato que falta.
+RELLENO = re.compile(r"/defecto\d*\.(?:jpg|jpeg|png|gif|webp)(?:[?#]|$)", re.I)
+
+
+def es_portada_de_relleno(url) -> bool:
+    return bool(RELLENO.search(str(url or "")))
+
+
 def imagen(d: dict) -> str:
-    return (d.get("imagen") or "").strip()
+    url = (d.get("imagen") or "").strip()
+    return "" if es_portada_de_relleno(url) else url
 
 
 def limpiar_xml(s) -> str:

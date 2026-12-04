@@ -224,7 +224,8 @@ def _gramos(valor) -> float | None:
 
 
 def guardar_producto(fila: dict, canal_ids: list[str] | None = None,
-                     incluir_imagen: bool = True) -> dict:
+                     incluir_imagen: bool = True,
+                     borrar_imagenes: bool = False) -> dict:
     """
     Crea o repara un producto desde una fila Matrixify (las 23 columnas).
 
@@ -293,7 +294,12 @@ def guardar_producto(fila: dict, canal_ids: list[str] | None = None,
         "variants": [variante],
     }
 
-    if imagen and incluir_imagen:
+    if borrar_imagenes:
+        # Una lista vacia borra lo que hubiera: es como se quitan las portadas
+        # de relleno ya subidas. Las variantes van en la misma llamada, asi que
+        # no se pierden al reemplazarse la lista de ficheros.
+        entrada["files"] = []
+    elif imagen and incluir_imagen:
         entrada["files"] = [{
             "originalSource": imagen,
             "contentType": "IMAGE",

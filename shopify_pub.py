@@ -298,6 +298,17 @@ _JOIN_PRECIO = """
     ) prov ON true
 """
 
+# Lo mismo que shopify_ficha.RELLENO, pero en SQL: la imagen generica de
+# "sin portada" de Casa del Libro no cuenta como portada. Si contara, el
+# libro pasaria el filtro y saldria a la tienda con el cartel de "sin
+# imagen" puesto de cubierta, que es peor que no publicarlo todavia.
+_RE_RELLENO = r"/defecto[0-9]*\.(jpg|jpeg|png|gif|webp)([?#]|$)"
+
+
+def _sin_relleno(col: str) -> str:
+    return f"NULLIF(CASE WHEN {col} ~* '{_RE_RELLENO}' THEN '' ELSE {col} END, '')"
+
+
 _SQL_CANDIDATOS = f"""
     FROM odoo_books_mirror m
     {_JOIN_PRECIO}
@@ -305,8 +316,8 @@ _SQL_CANDIDATOS = f"""
       AND m.barcode ~ '^97[89]'
       AND NULLIF(m.name, '') IS NOT NULL
       AND m.name <> m.barcode
-      AND COALESCE(NULLIF(m.cdl_image_url,''),
-                   NULLIF(m.gbooks_thumbnail,'')) IS NOT NULL
+      AND COALESCE({_sin_relleno('m.cdl_image_url')},
+                   {_sin_relleno('m.gbooks_thumbnail')}) IS NOT NULL
       AND NULLIF(m.description,'') IS NOT NULL
       AND LENGTH(m.description) >= {DESC_MINIMA}
       AND {_PRECIO_SQL} >= 2.90
@@ -818,6 +829,94 @@ def reparar_publicados(dry_run: bool = True, limite: int | None = None,
         if not dry_run:
             _audit("reparar",
                    f"Reparados en Shopify {job['reparados']:,} productos "
+                   f"({job['fallidos']} fallidos, {job['elapsed_s']}s)", job,
+                   error=(job["status"] == "error" or job["fallidos"] > 0))
+    return job
+
+
+def portadas_de_relleno(dry_run: bool = True, a_borrador: bool = True,
+                        limite: int | None = None) -> dict:
+    """
+    Quita de la tienda las portadas que no son portadas.
+
+    Casa del Libro devuelve una imagen generica -defecto1.jpg, defecto2.jpg...-
+    cuando no tiene la cubierta, y la subiamos como si lo fuera. En la tienda
+    queda peor que no tener imagen: parece descuido en vez de un dato que
+    falta. De ahora en adelante ni se publican ni se suben, pero los que ya
+    salieron hay que limpiarlos.
+
+    `a_borrador` los saca del escaparate mientras no tengan cubierta de
+    verdad, que es la regla que ya teniamos: sin portada no se publica. En
+    cuanto el proveedor mande la buena, vuelven solos por el camino normal.
+
+    Tambien vacia `image_src` en nuestra tabla, para que una reparacion
+    posterior no la vuelva a subir.
+    """
+    global _job
+    import shopify_api as sa
+
+    ensure_schema()
+    _job = {
+        "status": "running", "accion": "portadas", "dry_run": dry_run,
+        "started_at": datetime.now().isoformat(), "stage": "buscando",
+        "encontradas": 0, "limpiadas": 0, "fallidos": 0, "errors": [],
+        "elapsed_s": 0,
+    }
+    job = _job
+    t0 = time.monotonic()
+    conn = db.get_connection()
+    cur = conn.cursor()
+    try:
+        filtro = (f"WHERE estado = 'publicado' "
+                  f"AND image_src ~* '{_RE_RELLENO}'")
+        db.execute_query(cur, f"SELECT COUNT(*) FROM {TABLA} {filtro}")
+        job["encontradas"] = int(cur.fetchone()[0])
+
+        tope = limite or job["encontradas"]
+        db.execute_query(cur, f"""
+            SELECT {", ".join(d for _, d in COLUMNAS)}
+            FROM {TABLA} {filtro} ORDER BY handle LIMIT {tope}
+        """)
+        filas = [dict(zip(CABECERAS, r)) for r in cur.fetchall()]
+
+        if dry_run:
+            job["muestra"] = [{"handle": f["Handle"], "title": f["Title"],
+                               "imagen": f["Image Src"]} for f in filas[:20]]
+            job["stage"] = "dry_run_done"
+            job["status"] = "completed"
+            return job
+
+        job["stage"] = "limpiando"
+        for fila in filas:
+            if job["status"] != "running":
+                break
+            try:
+                if a_borrador:
+                    fila["Status"] = "draft"
+                sa.guardar_producto(fila, None, borrar_imagenes=True)
+                db.execute_query(cur, f"""
+                    UPDATE {TABLA} SET image_src = '', image_alt_text = ''
+                    WHERE handle = ?
+                """, (fila["Handle"],))
+                conn.commit()
+                job["limpiadas"] += 1
+            except Exception as e:
+                job["fallidos"] += 1
+                if len(job["errors"]) < 40:
+                    job["errors"].append(f"{fila['Handle']}: {str(e)[:400]}")
+        if job["status"] == "running":
+            job["status"] = "completed"
+        job["stage"] = "done"
+    except Exception as e:
+        job["status"] = "error"
+        job["errors"].append(f"{type(e).__name__}: {e}"[:300])
+        print(f"[ShopifyPub] portadas FAIL: {e!r}")
+    finally:
+        conn.close()
+        job["elapsed_s"] = round(time.monotonic() - t0, 1)
+        if not dry_run:
+            _audit("portadas-de-relleno",
+                   f"Quitadas {job['limpiadas']:,} portadas de relleno "
                    f"({job['fallidos']} fallidos, {job['elapsed_s']}s)", job,
                    error=(job["status"] == "error" or job["fallidos"] > 0))
     return job

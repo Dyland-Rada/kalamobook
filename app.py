@@ -5919,6 +5919,28 @@ async def shopify_reparar(
     return JSONResponse(content={"status": "started", "accion": "reparar"})
 
 
+@app.post("/api/v1/shopify/portadas-de-relleno", tags=["Shopify"])
+async def shopify_portadas_de_relleno(
+    limite: int | None = Query(None, ge=1),
+    a_borrador: bool = Query(True, description="Sacarlos del escaparate"),
+    dry_run: bool = Query(True, description="True = solo decir cuantos son"),
+):
+    """
+    Quita la imagen generica de "sin portada" del proveedor a los libros que
+    salieron con ella de cubierta, y por defecto los pasa a borrador hasta que
+    tengan una de verdad.
+    """
+    import shopify_pub as sp
+    if sp.get_status().get("status") == "running":
+        return JSONResponse(status_code=409, content={
+            "status": "error", "message": "Ya hay un job de Shopify corriendo."})
+    if dry_run:
+        return JSONResponse(content=sp.portadas_de_relleno(
+            dry_run=True, a_borrador=a_borrador, limite=limite))
+    _shopify_en_hilo(sp.portadas_de_relleno, False, a_borrador, limite)
+    return JSONResponse(content={"status": "started", "accion": "portadas"})
+
+
 @app.post("/api/v1/shopify/exportar", tags=["Shopify"])
 async def shopify_exportar(estado: str = Query("generado")):
     """Escribe el XLSX Matrixify de las fichas en ese estado."""
