@@ -3575,6 +3575,31 @@ async def compras_matriz_proveedores():
         seleccion_proveedor.matriz_proveedores))
 
 
+@app.get("/api/v1/compras/desde-pedidos", tags=["Compras"])
+async def compras_desde_pedidos(
+    exigir_fresco: bool = Query(False),
+    dias_sospechoso: int | None = Query(None, ge=0,
+        description="aparta los pedidos sin servir mas viejos que esto"),
+    con_ficheros: bool = Query(True, description="armar el PEDIDO de cada uno"),
+):
+    """
+    La cadena entera en seco: pedidos de clientes sin servir -> que hay que
+    comprar -> a que proveedor -> fichero de pedido.
+
+    NO ENVIA NADA. Hoy no estamos dados de alta como emisores SINLI en
+    ningun proveedor, asi que esto deja los ficheros para mirarlos.
+    """
+    import compras_pedidos
+    try:
+        r = await asyncio.to_thread(
+            compras_pedidos.plan_desde_pedidos, None, exigir_fresco,
+            dias_sospechoso, con_ficheros)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
+    return JSONResponse(content=r)
+
+
 @app.post("/api/v1/compras/plan", tags=["Compras"])
 async def compras_plan(payload: dict = Body(...)):
     """
