@@ -1,0 +1,273 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+
+	<xs:simpleType name="MonedaEuroPositivo">
+		<xs:annotation>
+      <xs:documentation>Precios positivos con '.' como separador decimal y 2 decimales obligatorios</xs:documentation>
+    </xs:annotation>
+		<xs:restriction base="xs:double">
+			<xs:pattern value="[0-9]+\.[0-9]{2}">
+			</xs:pattern>
+		</xs:restriction>
+	</xs:simpleType>
+
+	<xs:simpleType name="MonedaEuro">
+		<xs:annotation>
+      <xs:documentation>Precios positivos con '.' como separador decimal y 2 decimales obligatorios</xs:documentation>
+    </xs:annotation>
+		<xs:restriction base="xs:double">
+		</xs:restriction>
+	</xs:simpleType>
+
+    <xs:simpleType name="CodigoPostal">
+		<xs:annotation>
+			<xs:documentation>Códigos postales españoles</xs:documentation>
+		</xs:annotation>
+		<xs:restriction base="xs:string">
+			<!--
+			<xs:length value="10"/>
+			<xs:pattern value="[0-9]*">
+			</xs:pattern>
+			 -->
+		</xs:restriction>
+	</xs:simpleType>
+
+	<xs:simpleType name="CadenaNoVacia">
+		<xs:annotation>
+			<xs:documentation>Tipo campo cadena no vacía</xs:documentation>
+		</xs:annotation>
+		<xs:restriction base="xs:string">
+			<xs:minLength value="1"/>
+		</xs:restriction>
+	</xs:simpleType>
+
+	<xs:simpleType name="Cadena">
+		<xs:annotation>
+			<xs:documentation>Tipo campo cadena</xs:documentation>
+		</xs:annotation>
+		<xs:restriction base="xs:string">
+			<xs:minLength value="0"/>
+		</xs:restriction>
+	</xs:simpleType>
+
+    <xs:simpleType name="ean">
+	  <xs:restriction base="xs:string">
+	    <xs:length value="13"/>
+	  </xs:restriction>
+	</xs:simpleType>
+
+	<xs:simpleType name="numeroTelefono">
+		<xs:annotation>
+			<xs:documentation>Control número teléfono</xs:documentation>
+		</xs:annotation>
+		<xs:restriction base="xs:string">
+		    <xs:minLength value="9"/>
+			<xs:pattern value="[0-9 ]*"/>
+		</xs:restriction>
+	</xs:simpleType>
+
+	<xs:simpleType name="SiNo">
+		<xs:annotation>
+			<xs:documentation>Campo de tipo S/N, Si o No</xs:documentation>
+		</xs:annotation>
+		<xs:restriction base="xs:NMTOKEN">
+			<xs:enumeration value="S"/>
+			<xs:enumeration value="N"/>
+		</xs:restriction>
+	</xs:simpleType>
+
+    <xs:element name="pedidoDropShipping">
+		<xs:complexType>
+			<xs:all>
+				<xs:element maxOccurs="1" minOccurs="0" name="origen" type="Cadena">
+				    <xs:annotation>
+							<xs:documentation>Origen del pedido</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element name="usuario" type="CadenaNoVacia">
+				    <xs:annotation>
+							<xs:documentation>Usuario de conexión proporcionado por Azeta</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element name="password" type="CadenaNoVacia">
+				    <xs:annotation>
+							<xs:documentation>Clave de conexión proporcionado por Azeta</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+
+				<xs:element name="pedido_cliente" type="Cadena" maxOccurs="1" minOccurs="0">
+				    <xs:annotation>
+							<xs:documentation>código del pedido para el cliente</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+
+				<xs:element name="pedido_cliente_final" type="Cadena" maxOccurs="1" minOccurs="0">
+				    <xs:annotation>
+							<xs:documentation>código del pedido para el cliente final</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+
+				<xs:element name="fecha_servicio" type="xs:date" maxOccurs="1" minOccurs="0">
+				    <xs:annotation>
+							<xs:documentation>Fecha entrega prevista (YYYY-MM-DD)</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+
+
+				<xs:element name="cliente_pais" type="Cadena" maxOccurs="1" minOccurs="0">
+				    <xs:annotation>
+							<xs:documentation>Código ISO país, si vacío se considera el pais España</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element name="cliente_nombre" type="CadenaNoVacia">
+				    <xs:annotation>
+							<xs:documentation>Nombre completo del cliente final</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element name="cliente_direccion" type="CadenaNoVacia">
+				    <xs:annotation>
+							<xs:documentation>Dirección completa del envío</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element name="cliente_codigo_postal" type="CodigoPostal">
+				    <xs:annotation>
+							<xs:documentation>Código postal del envío</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element name="cliente_codigo_estado_usa" type="Cadena" maxOccurs="1" minOccurs="0">
+					<xs:annotation>
+						<xs:documentation>En este campo se pasa el codigo ISO estado usa y el nombre "iso nombre_estado"</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element name="cliente_localidad" type="CadenaNoVacia">
+				    <xs:annotation>
+							<xs:documentation>Localidad del envío</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element name="cliente_telefono" type="numeroTelefono">
+				    <xs:annotation>
+							<xs:documentation>Teléfono de contacto para el envío</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element name="cliente_email" type="Cadena">
+				    <xs:annotation>
+							<xs:documentation>email de contacto para las notificaciones</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element maxOccurs="1" minOccurs="0" name="observaciones_pedido" type="Cadena">
+				    <xs:annotation>
+							<xs:documentation>Observaciones del pedido</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element default="N" maxOccurs="1" minOccurs="0" name="reservar_completo" type="SiNo">
+					<xs:annotation>
+						<xs:documentation>Si no puede reservar todo lo pedido, no se registra en AZETA, lo ignora, por defecto 'N'</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element default="N" maxOccurs="1" minOccurs="0" name="dejar_pendientes" type="SiNo">
+					<xs:annotation>
+						<xs:documentation>los que no pueda reservar no los deja pendientes, por defecto a 'N'</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element default="S" maxOccurs="1" minOccurs="0" name="modo_pruebas" type="SiNo">
+				    <xs:annotation>
+							<xs:documentation>En modo pruebas no hace realmente las reservas, pero si devuelve las que podría realizar en el momento de la llamada, por defecto 'S'</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element default="N" maxOccurs="1" minOccurs="0" name="marca_blanca" type="SiNo">
+				    <xs:annotation>
+							<xs:documentation>Detectamos si el pedido es de marca blanca, por defecto 'N'</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+
+				<xs:element maxOccurs="1" minOccurs="0" name="gastos_envio" type="MonedaEuro">
+				    <xs:annotation>
+							<xs:documentation>Gastos de envío del pedido, si vacio lo calcula AZETA</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+
+				<xs:element default="N" maxOccurs="1" minOccurs="0" name="costes_envio" type="SiNo">
+				    <xs:annotation>
+							<xs:documentation>Detectamos si el pedido debe llegar gastos o no, por defecto 'N'</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element default="N" maxOccurs="1" minOccurs="0" name="gestion_propia" type="SiNo">
+				    <xs:annotation>
+							<xs:documentation>Determina si el pedido es completamente autogestionado o no</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element maxOccurs="1" minOccurs="0" name="pvp_cobrado" type="MonedaEuroPositivo">
+				    <xs:annotation>
+							<xs:documentation>Total cobrado al cliente, incluyendo los gastos de envio</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+
+				<xs:element maxOccurs="1" minOccurs="0" name="id_tpv" type="Cadena">
+				    <xs:annotation>
+							<xs:documentation>Identificador de la transaccion para el TPV</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+
+				<xs:element maxOccurs="1" minOccurs="0" name="cod_gesdis_regalo" type="Cadena">
+				    <xs:annotation>
+							<xs:documentation>Codigo gesdis del articulo de regalo</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element maxOccurs="1" minOccurs="0" name="mensaje_regalo" type="Cadena">
+				    <xs:annotation>
+							<xs:documentation>Mensaje a ponerle al destinatario del regalo</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element maxOccurs="1" minOccurs="0" name="para_regalo"	type="Cadena">
+				    <xs:annotation>
+							<xs:documentation>Para quien va el regalo</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<xs:element maxOccurs="1" minOccurs="0" name="cod_transportista" type="Cadena">
+					<xs:annotation>
+						<xs:documentation>Código del transportista en Azeta</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<!-- MAG 02/02/2023 pedidos pendientes WMB -->
+				<xs:element default="N" maxOccurs="1" minOccurs="0" name="servir_completo" type="Cadena">
+					<xs:annotation>
+						<xs:documentation>Pedidos pendientes WMB</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+				<!-- David 24/08/2023 Permitir IBD -->
+				<xs:element default="N" maxOccurs="1" minOccurs="0" name="permite_ibd" type="Cadena">
+					<xs:annotation>
+						<xs:documentation>Permitir artículos de impresión bajo demanda, por defecto N (S/N)</xs:documentation>
+					</xs:annotation>
+				</xs:element>
+
+
+				<xs:element name="detalle_pedido">
+					<xs:complexType>
+						<xs:sequence>
+							<xs:element maxOccurs="unbounded" minOccurs="1" name="linea_pedido">
+								<xs:complexType>
+									<xs:all>
+										<xs:element name="ean" type="ean"/>
+										<xs:element name="cantidad" type="xs:nonNegativeInteger"/>
+										<xs:element maxOccurs="1" minOccurs="0" name="pvp" type="MonedaEuroPositivo"/>
+										<xs:element default="N" maxOccurs="1" minOccurs="0" name="dejar_pendientes" type="SiNo">
+											<xs:annotation>
+												<xs:documentation>'N' =&gt; los que no pueda reservar no los deja pendientes, por defecto a 'N'</xs:documentation>
+											</xs:annotation>
+										</xs:element>
+										<xs:element default="N" maxOccurs="1" minOccurs="0" name="reservar_completo" type="SiNo">
+											<xs:annotation>
+												<xs:documentation>'S' =&gt; Si no puede reservar toda la cantidad, no pide el artículo, por defecto 'N'</xs:documentation>
+											</xs:annotation>
+										</xs:element>
+								</xs:all>
+                </xs:complexType>
+              </xs:element>
+            </xs:sequence>
+          </xs:complexType>
+        </xs:element>
+      </xs:all>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>

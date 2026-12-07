@@ -3575,6 +3575,99 @@ async def compras_matriz_proveedores():
         seleccion_proveedor.matriz_proveedores))
 
 
+def _azeta_responde(fn, *args, **kwargs):
+    """Las llamadas a AZETA fallan por cosas previsibles; que se lean."""
+    import azeta_pedidos
+    try:
+        return JSONResponse(content=fn(*args, **kwargs))
+    except azeta_pedidos.AzetaError as e:
+        return JSONResponse(status_code=400, content={
+            "status": "error", "message": str(e)[:400]})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
+
+
+@app.get("/api/v1/azeta/ws/estado", tags=["Compras"])
+async def azeta_estado():
+    """Si se puede hablar con AZETA y en que modo. No llama a nadie."""
+    import azeta_pedidos
+    return JSONResponse(content=azeta_pedidos.configurado())
+
+
+@app.post("/api/v1/azeta/ws/stock", tags=["Compras"])
+async def azeta_stock(payload: dict = Body(...)):
+    """
+    Que tiene AZETA ahora mismo, preguntado en vivo: {"eans": [...]}.
+
+    Es la unica via para saberlo. Su stock no llega en el fichero diario
+    como el de los demas, asi que en libros_proveedor esta vacio.
+    """
+    import azeta_pedidos
+    eans = payload.get("eans") or payload.get("isbns") or []
+    return await asyncio.to_thread(
+        _azeta_responde, azeta_pedidos.consultar_stock, eans)
+
+
+@app.post("/api/v1/azeta/ws/pedido", tags=["Compras"])
+async def azeta_pedido(payload: dict = Body(...)):
+    """
+    Pedido a nuestro almacen. EN PRUEBAS salvo que se pida lo contrario.
+
+    {"lineas": [{"ean", "cantidad", "id"}], "numero_transaccion": "...",
+     "modo_pruebas": true, "forzar_envio": false}
+
+    Un pedido real necesita ademas AZETA_WS_REAL=1 en el entorno: el
+    esquema de AZETA da por REAL el pedido al que le falta modo_pruebas,
+    y equivocarse aqui se anula por telefono.
+    """
+    import azeta_pedidos
+    return await asyncio.to_thread(
+        _azeta_responde, azeta_pedidos.pedido,
+        payload.get("lineas") or [],
+        payload.get("numero_transaccion") or "",
+        bool(payload.get("forzar_envio")),
+        payload.get("modo_pruebas", True) is not False,
+        payload.get("dejar_pendientes", True) is not False,
+        payload.get("reservar", True) is not False,
+        bool(payload.get("reservar_completo")))
+
+
+@app.post("/api/v1/azeta/ws/dropshipping", tags=["Compras"])
+async def azeta_dropshipping(payload: dict = Body(...)):
+    """
+    AZETA sirve al cliente final. EN PRUEBAS salvo que se pida lo contrario.
+
+    {"cliente": {nombre, direccion, codigo_postal, localidad, telefono,
+     email}, "lineas": [{"ean", "cantidad", "pvp"}]}
+
+    Esta modalidad NO deja pendientes: lo que no se reserve se cae del
+    pedido. Conviene llamar en pruebas, mirar `reservados` y confirmar.
+    """
+    import azeta_pedidos
+    return await asyncio.to_thread(
+        _azeta_responde, azeta_pedidos.pedido_dropshipping,
+        payload.get("cliente") or {},
+        payload.get("lineas") or [],
+        payload.get("pedido_cliente"),
+        payload.get("modo_pruebas", True) is not False,
+        bool(payload.get("reservar_completo")),
+        payload.get("observaciones") or "")
+
+
+@app.post("/api/v1/azeta/ws/anular", tags=["Compras"])
+async def azeta_anular(payload: dict = Body(...)):
+    """
+    Anula un pedido en AZETA: {"codigo_pedido": "..."}.
+
+    Solo hasta que entra en preparacion, asi que cuanto antes.
+    """
+    import azeta_pedidos
+    return await asyncio.to_thread(
+        _azeta_responde, azeta_pedidos.anular_pedido,
+        payload.get("codigo_pedido") or payload.get("pedido_azeta") or "")
+
+
 @app.get("/api/v1/compras/desde-pedidos", tags=["Compras"])
 async def compras_desde_pedidos(
     exigir_fresco: bool = Query(False),

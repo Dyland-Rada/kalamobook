@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+	<xs:element name="stock">
+		<xs:complexType>
+			<xs:sequence>
+				<xs:element ref="usuario"/>
+				<xs:element ref="password"/>
+				<xs:element ref="tipo_clave" maxOccurs="1" minOccurs="0"/>
+				<xs:element ref="preventa" maxOccurs="1" minOccurs="0"/>
+				<xs:element ref="marca_blanca" maxOccurs="1" minOccurs="0"/>
+				<xs:element ref="ean" maxOccurs="unbounded"/>
+			</xs:sequence>
+		</xs:complexType>
+	</xs:element>
+	<xs:element name="usuario" type="xs:string"/>
+	<xs:element name="password" type="xs:string"/>
+	<xs:element name="tipo_clave" type="xs:string">
+	    <xs:annotation>
+				<xs:documentation>Tipo clave usada</xs:documentation>
+		</xs:annotation>
+	</xs:element>
+	<xs:element name="preventa" type="xs:string">
+	    <xs:annotation>
+				<xs:documentation>Si el articulo es preventa</xs:documentation>
+		</xs:annotation>
+	</xs:element>
+	<xs:element name="marca_blanca" type="xs:string">
+	    <xs:annotation>
+				<xs:documentation>Si el articulo es de marca blanca</xs:documentation>
+		</xs:annotation>
+	</xs:element>
+	<xs:element name="ean">
+		<xs:simpleType>
+			<xs:restriction base="xs:string">
+				<xs:length value="13"/>
+			</xs:restriction>
+		</xs:simpleType>
+	</xs:element>
+</xs:schema>

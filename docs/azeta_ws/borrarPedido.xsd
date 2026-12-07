@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+	
+	<xs:simpleType name="CadenaNoVacia">
+		<xs:annotation>
+			<xs:documentation>Tipo campo cadena no vacía</xs:documentation>
+		</xs:annotation>	
+		<xs:restriction base="xs:string">
+			<xs:minLength value="1"/>
+		</xs:restriction>
+	</xs:simpleType>	
+									
+    <xs:element name="borrarPedido">
+		<xs:complexType>
+			<xs:sequence>
+				<xs:element name="usuario" type="CadenaNoVacia">
+				    <xs:annotation>
+							<xs:documentation>Usuario de conexion proporcionado por Azeta</xs:documentation>
+					</xs:annotation>					
+				</xs:element>
+				<xs:element name="password" type="CadenaNoVacia">
+				    <xs:annotation>
+							<xs:documentation>Clave de conexion proporcionado por Azeta</xs:documentation>
+					</xs:annotation>				
+				</xs:element>
+				<xs:element name="codigo_pedido" type="CadenaNoVacia">
+				    <xs:annotation>
+							<xs:documentation>Codigo del pedido a borrar, codigo de Azeta</xs:documentation>
+					</xs:annotation>				
+				</xs:element>
+				<xs:element name="num_pedido" type="xs:string" maxOccurs="1" minOccurs="0">
+				    <xs:annotation>
+							<xs:documentation>Numero de pedido</xs:documentation>
+					</xs:annotation>				
+				</xs:element>								
+		</xs:sequence>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>

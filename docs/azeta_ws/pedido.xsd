@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+	<xs:element name="pedido">
+		<xs:complexType>
+			<xs:all>
+				<xs:element name="usuario" type="xs:string"/>
+				<xs:element name="password" type="xs:string"/>
+				<xs:element name="origen" type="xs:string" maxOccurs="1" minOccurs="0"/>
+				<xs:element name="numero_transaccion">
+					<xs:simpleType>
+						<xs:annotation>
+							<xs:documentation>Indica el número de transaccion/pedido por parte de la libreria.</xs:documentation>
+						</xs:annotation>
+						<xs:restriction base="xs:string"/>
+					</xs:simpleType>
+				</xs:element>
+				<xs:element default="N" name="forzar_envio">
+					<xs:simpleType>
+						<xs:annotation>
+							<xs:documentation>
+								Indica si la libreria quiere forzar el envio del pedido, asumiendo gastos de envio si los hubiera
+							</xs:documentation>
+						</xs:annotation>
+						<xs:restriction base="xs:NMTOKEN">
+							<xs:enumeration value="S"/>
+							<xs:enumeration value="N"/>
+						</xs:restriction>
+					</xs:simpleType>
+				</xs:element>
+				<xs:element name="modo_pruebas" default="N" minOccurs="0">
+					<xs:simpleType>
+						<xs:annotation>
+							<xs:documentation>En modo pruebas, solamente se comprueba si existe stock de todos los articulos del pedido.</xs:documentation>
+						</xs:annotation>
+						<xs:restriction base="xs:NMTOKEN">
+							<xs:enumeration value="S"/>
+							<xs:enumeration value="N"/>
+						</xs:restriction>
+					</xs:simpleType>
+				</xs:element>
+				<xs:element name="detalle_pedido">
+					<xs:complexType>
+						<xs:sequence>
+							<xs:element maxOccurs="unbounded" name="linea_pedido">
+								<xs:complexType>
+									<xs:sequence>
+										<xs:element name="ean">
+											<xs:simpleType>
+												<xs:restriction base="xs:string">
+													<xs:length value="13"/>
+												</xs:restriction>
+											</xs:simpleType>
+										</xs:element>
+										<xs:element name="cantidad" type="xs:nonNegativeInteger"/>
+										<xs:element name="dejar_pendientes">
+											<xs:annotation>
+												<xs:documentation>
+												Indica si la libreria, quiere que el proveedor deje "pendientes" respecto a esta línea de pedido
+											</xs:documentation>
+											</xs:annotation>
+											<xs:simpleType>
+												<xs:restriction base="xs:NMTOKEN">
+													<xs:enumeration value="S"/>
+													<xs:enumeration value="N"/>
+												</xs:restriction>
+											</xs:simpleType>
+										</xs:element>
+										<xs:element name="pedir_reservar">
+											<xs:simpleType>
+												<xs:annotation>
+													<xs:documentation>
+														Indica si la libreria, quiere forzar la reserva de stock en el sistema informatico del proveedor o sencillamente quiere realizar el pedido.
+														Si se reserva el stock, el proveedor deberá garantizar el envio de dicho pedido.
+													</xs:documentation>
+												</xs:annotation>
+												<xs:restriction base="xs:NMTOKEN">
+													<xs:enumeration value="P"/>
+													<xs:enumeration value="R"/>
+												</xs:restriction>
+											</xs:simpleType>
+										</xs:element>
+										<xs:element name="reservar_completo">
+											<xs:simpleType>
+												<xs:annotation>
+													<xs:documentation>
+														Indica que la libreria quiere reservar el total de unidades del pedido. Si el proveedor no tuviera suficiente stock, 
+														no podrá aceptar el pedido
+													</xs:documentation>
+												</xs:annotation>
+												<xs:restriction base="xs:NMTOKEN">
+													<xs:enumeration value="S"/>
+													<xs:enumeration value="N"/>
+												</xs:restriction>
+											</xs:simpleType>
+										</xs:element>
+										<xs:element name="id_linea_pedido">
+											<xs:simpleType>
+												<xs:annotation>
+													<xs:documentation>
+														Indica un valor único por cada linea de pedido, para identificar univocamente en el XML resultado del pedido
+														cada item pedido al proveedor (por si en el mismo pedido se incluyeran mas de una vez un mismo EAN)
+													</xs:documentation>
+												</xs:annotation>
+												<xs:restriction base="xs:string"/>
+											</xs:simpleType>
+										</xs:element>
+									</xs:sequence>
+								</xs:complexType>
+							</xs:element>
+						</xs:sequence>
+					</xs:complexType>
+				</xs:element>
+			</xs:all>
+		</xs:complexType>
+	</xs:element>
+</xs:schema>
