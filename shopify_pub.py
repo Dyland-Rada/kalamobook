@@ -924,10 +924,13 @@ def mojibake_resumen(limite: int = 20) -> dict:
     ensure_schema()
     conn = db.get_connection()
     cur = conn.cursor()
+    # STRPOS y no LIKE: db.execute_query llama a psycopg2 con una tupla de
+    # parametros, asi que un '%' suelto en el texto de la consulta lo toma
+    # por un marcador de formato y revienta. Es la misma trampa que el '?'.
     marcas = " OR ".join(
-        f"m.name LIKE '%{c}%'" for c in _MARCAS_MOJIBAKE)
+        f"STRPOS(m.name, '{c}') > 0" for c in _MARCAS_MOJIBAKE)
     marcas_s = " OR ".join(
-        f"s.title LIKE '%{c}%'" for c in _MARCAS_MOJIBAKE)
+        f"STRPOS(s.title, '{c}') > 0" for c in _MARCAS_MOJIBAKE)
     out = {"status": "ok", "generado_en": datetime.now().isoformat()}
     try:
         db.execute_query(cur, f"""
@@ -951,9 +954,9 @@ def mojibake_resumen(limite: int = 20) -> dict:
         marca = _MARCAS_MOJIBAKE[0]
         db.execute_query(cur, f"""
             SELECT trozo, COUNT(*) AS veces FROM (
-              SELECT SUBSTRING(m.name FROM POSITION('{marca}' IN m.name) FOR 3) AS trozo
+              SELECT SUBSTRING(m.name FROM STRPOS(m.name, '{marca}') FOR 3) AS trozo
               FROM odoo_books_mirror m
-              WHERE m.name LIKE '%{marca}%'
+              WHERE STRPOS(m.name, '{marca}') > 0
             ) t
             WHERE trozo <> ''
             GROUP BY trozo ORDER BY veces DESC LIMIT {int(limite)}
