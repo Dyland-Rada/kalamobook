@@ -12,10 +12,15 @@ en ningun proveedor, asi que aunque hubiera envio no habria a donde mandarlo.
 Esto deja los ficheros listos para mirarlos y para enseñarselos al
 proveedor cuando pida una muestra.
 
-LA EDAD DEL PEDIDO IMPORTA. El mas antiguo sin servir es de agosto, cuatro
-meses. Comprar a ciegas todo lo que esta sin servir significaria comprar
-libros para pedidos que probablemente ya no existen, asi que cada linea
-sale con los dias que lleva esperando y hay un corte configurable.
+SOLO LO NUEVO, y esto es una regla de negocio, no una precaucion mia. La
+cola de pedidos sin servir arrastra meses (el mas antiguo es de agosto) y
+esa cola NO se compra: se resuelve a mano. Aqui solo entra lo que se vende
+a partir de la fecha de puesta en marcha.
+
+El corte es por DIA, no por hora. El filtro de fechas de Shopify respeta el
+dia pero ignora la hora que le pongas, asi que "desde las 14:00" no existe:
+si se arranca a media tarde, o se acepta lo que ya se haya vendido hoy, o
+se pone la fecha de mañana.
 """
 
 import os
@@ -32,15 +37,14 @@ NUESTRO_CODIGO = os.environ.get("SINLI_CODIGO", "L0005116")
 NUESTRO_EMAIL = os.environ.get("SINLI_EMAIL", "kalamo.web@gmail.com")
 NUESTRO_NOMBRE = os.environ.get("SINLI_NOMBRE", "KALAMO BOOKS")
 
-# Por encima de esto un pedido sin servir es sospechoso y no entra en la
-# compra sin que alguien lo mire. 0 = no filtrar.
-DIAS_SOSPECHOSO = int(os.environ.get("COMPRAS_DIAS_SOSPECHOSO", "30"))
+# Puesta en marcha, AAAA-MM-DD. Nada vendido antes se compra. Sin
+# configurar se toma hoy, que es lo unico seguro que puede significar
+# arrancar sin fecha: desde luego no "comprate los atrasos de cuatro meses".
+DESDE = os.environ.get("COMPRAS_DESDE", "")
 
 _CONSULTA = """
-query($cursor: String) {
-  orders(first: 100, after: $cursor,
-         query: "fulfillment_status:unfulfilled AND status:open",
-         sortKey: CREATED_AT) {
+query($cursor: String, $filtro: String) {
+  orders(first: 100, after: $cursor, query: $filtro, sortKey: CREATED_AT) {
     pageInfo { hasNextPage endCursor }
     nodes {
       id
@@ -69,16 +73,32 @@ def _es_isbn(valor) -> bool:
     return len(s) == 13 and s[:3] in ("978", "979")
 
 
-def pedidos_sin_servir(maximo_paginas: int = 20) -> dict:
+def corte(desde=None) -> str:
+    """La fecha a partir de la cual se compra. Hoy si nadie dice otra cosa."""
+    v = str(desde or DESDE or "").strip()
+    if not v:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    try:
+        return datetime.strptime(v[:10], "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        raise ValueError(f"fecha de puesta en marcha no valida: {v!r}"
+                         " (se espera AAAA-MM-DD)")
+
+
+def pedidos_sin_servir(desde=None, maximo_paginas: int = 20) -> dict:
     """
-    Lo que los clientes han comprado y nadie ha servido.
+    Lo que se ha vendido desde la puesta en marcha y nadie ha servido.
 
     Cuenta `unfulfilledQuantity` y no `quantity`: un pedido servido a
     medias solo necesita que se compre lo que falta.
     """
+    corta = corte(desde)
+    filtro = ("fulfillment_status:unfulfilled AND status:open"
+              f" AND created_at:>={corta}")
     pedidos, cursor, paginas, truncadas = [], None, 0, []
     while paginas < maximo_paginas:
-        r = shopify_api.graphql(_CONSULTA, {"cursor": cursor})
+        r = shopify_api.graphql(_CONSULTA, {"cursor": cursor,
+                                            "filtro": filtro})
         bloque = (((r or {}).get("data") or {}).get("orders") or {})
         for o in bloque.get("nodes") or []:
             li = o.get("lineItems") or {}
@@ -108,30 +128,25 @@ def pedidos_sin_servir(maximo_paginas: int = 20) -> dict:
             break
         cursor = pagina.get("endCursor")
     return {"pedidos": pedidos, "paginas": paginas,
-            "lineas_truncadas": truncadas}
+            "lineas_truncadas": truncadas, "desde": corta}
 
 
-def agrupar(pedidos: list[dict], dias_sospechoso: int | None = None) -> dict:
+def agrupar(pedidos: list[dict]) -> dict:
     """
-    Suma por ISBN lo que hay que comprar, y aparta lo que no se compra.
+    Suma por ISBN lo que hay que comprar, y aparta lo que no se puede.
 
     Un mismo libro pedido por tres clientes es una sola linea de tres
     unidades en el pedido al proveedor, pero hay que poder volver atras y
     decir de que pedidos sale: por eso cada ISBN se lleva su lista.
     """
-    corte = DIAS_SOSPECHOSO if dias_sospechoso is None else dias_sospechoso
     porisbn: dict[str, dict] = {}
-    viejos, sin_isbn = [], []
+    sin_isbn = []
     for p in pedidos:
-        viejo = corte > 0 and p["dias"] > corte
         for l in p["lineas"]:
             marca = {"pedido": p["pedido"], "dias": p["dias"],
                      "unidades": l["unidades"], "titulo": l["titulo"]}
             if not l["es_isbn"]:
                 sin_isbn.append(dict(marca, sku=l["isbn"]))
-                continue
-            if viejo:
-                viejos.append(dict(marca, isbn=l["isbn"]))
                 continue
             g = porisbn.setdefault(l["isbn"], {
                 "isbn": l["isbn"], "titulo": l["titulo"],
@@ -140,9 +155,7 @@ def agrupar(pedidos: list[dict], dias_sospechoso: int | None = None) -> dict:
             g["pedidos"].append(p["pedido"])
     return {
         "a_comprar": sorted(porisbn.values(), key=lambda x: x["isbn"]),
-        "apartados_por_viejos": viejos,
         "apartados_sin_isbn": sin_isbn,
-        "corte_dias": corte,
     }
 
 
@@ -166,18 +179,18 @@ def _datos_proveedor(emails: list[str]) -> dict:
 
 def plan_desde_pedidos(preferencia: list[str] | None = None,
                        exigir_fresco: bool = False,
-                       dias_sospechoso: int | None = None,
+                       desde=None,
                        con_ficheros: bool = True,
                        codigo_base: str = "KB") -> dict:
     """
-    La cadena entera, en seco: pedidos de cliente -> que comprar -> a quien
-    -> fichero por proveedor.
+    La cadena entera, en seco: ventas nuevas -> que comprar -> a quien ->
+    fichero por proveedor.
 
     `con_ficheros=False` para ver solo el reparto sin armar nada, que es
     mas rapido y es lo que quiere una pantalla.
     """
-    crudo = pedidos_sin_servir()
-    agrupado = agrupar(crudo["pedidos"], dias_sospechoso)
+    crudo = pedidos_sin_servir(desde)
+    agrupado = agrupar(crudo["pedidos"])
     lineas = [{"isbn": g["isbn"], "unidades": g["unidades"]}
               for g in agrupado["a_comprar"]]
 
@@ -185,6 +198,7 @@ def plan_desde_pedidos(preferencia: list[str] | None = None,
         "status": "ok",
         "generado_en": datetime.now().isoformat(),
         "enviado": False,
+        "desde": crudo["desde"],
         "pedidos_sin_servir": len(crudo["pedidos"]),
         "titulos_a_comprar": len(lineas),
         "unidades_a_comprar": sum(l["unidades"] for l in lineas),

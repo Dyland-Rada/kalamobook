@@ -3578,13 +3578,17 @@ async def compras_matriz_proveedores():
 @app.get("/api/v1/compras/desde-pedidos", tags=["Compras"])
 async def compras_desde_pedidos(
     exigir_fresco: bool = Query(False),
-    dias_sospechoso: int | None = Query(None, ge=0,
-        description="aparta los pedidos sin servir mas viejos que esto"),
+    desde: str | None = Query(None,
+        description="AAAA-MM-DD; solo se compra lo vendido a partir de ese"
+                    " dia. Por defecto, hoy"),
     con_ficheros: bool = Query(True, description="armar el PEDIDO de cada uno"),
 ):
     """
-    La cadena entera en seco: pedidos de clientes sin servir -> que hay que
+    La cadena entera en seco: ventas nuevas sin servir -> que hay que
     comprar -> a que proveedor -> fichero de pedido.
+
+    Los atrasos NO entran: solo lo vendido desde la puesta en marcha. La
+    cola vieja se resuelve a mano.
 
     NO ENVIA NADA. Hoy no estamos dados de alta como emisores SINLI en
     ningun proveedor, asi que esto deja los ficheros para mirarlos.
@@ -3593,7 +3597,10 @@ async def compras_desde_pedidos(
     try:
         r = await asyncio.to_thread(
             compras_pedidos.plan_desde_pedidos, None, exigir_fresco,
-            dias_sospechoso, con_ficheros)
+            desde, con_ficheros)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={
+            "status": "error", "message": str(e)[:300]})
     except Exception as e:
         return JSONResponse(status_code=500, content={
             "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
