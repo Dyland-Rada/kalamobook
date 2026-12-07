@@ -902,6 +902,89 @@ def portadas_resumen() -> dict:
         conn.close()
 
 
+def precios_faltantes(limite: int = 20) -> dict:
+    """
+    De los libros que se pueden vender, cuales estan a 0,00 y de donde
+    podria salir su precio.
+
+    Hay cuatro sitios donde puede haber precio y conviene no confundirlos:
+
+      tienda    - lo que Shopify cobra HOY, leido por shopify_precios. Si
+                  aqui hay precio y en nuestra tabla no, el que esta viejo
+                  es nuestro registro y no hay dinero perdido.
+      referencia- pvp_referencia, el PVP de catalogo con sus capas.
+      catalogo  - catalogo_publicable.precio_odoo, ya calculado.
+      proveedor - lo que manda el proveedor que tiene existencias.
+
+    Lo unico irrecuperable es la ultima columna: ni uno solo de los cuatro.
+    """
+    ensure_schema()
+    conn = db.get_connection()
+    cur = conn.cursor()
+    base = f"""
+        FROM {TABLA} s
+        LEFT JOIN shopify_precio p     ON p.handle = s.handle
+        LEFT JOIN pvp_referencia r     ON r.isbn = s.handle
+        LEFT JOIN catalogo_publicable c ON c.isbn = s.handle
+        LEFT JOIN LATERAL (
+            SELECT MAX(lp.precio_con_iva) AS precio
+            FROM libros_proveedor lp
+            WHERE lp.isbn = s.handle AND lp.stock_disponible > 0
+        ) prov ON true
+        WHERE s.estado = 'publicado'
+          AND COALESCE(NULLIF(s.variant_price, '')::numeric, 0) < 2.90
+          AND EXISTS (SELECT 1 FROM libros_proveedor lp2
+                      WHERE lp2.isbn = s.handle AND lp2.stock_disponible > 0)
+    """
+    try:
+        db.execute_query(cur, f"""
+            SELECT
+              COUNT(*),
+              COUNT(*) FILTER (WHERE COALESCE(p.precio_tienda, 0) >= 2.90),
+              COUNT(*) FILTER (WHERE COALESCE(r.pvp, 0) >= 2.90),
+              COUNT(*) FILTER (WHERE COALESCE(c.precio_odoo, 0) >= 2.90),
+              COUNT(*) FILTER (WHERE COALESCE(prov.precio, 0) >= 2.90),
+              COUNT(*) FILTER (WHERE COALESCE(p.precio_tienda, 0) < 2.90
+                                 AND COALESCE(r.pvp, 0) < 2.90
+                                 AND COALESCE(c.precio_odoo, 0) < 2.90
+                                 AND COALESCE(prov.precio, 0) < 2.90)
+            {base}
+        """)
+        total, en_tienda, con_ref, con_cat, con_prov, sin_nada = (
+            int(x) for x in cur.fetchone())
+
+        db.execute_query(cur, f"""
+            SELECT s.handle, s.title, s.variant_price,
+                   p.precio_tienda, r.pvp, c.precio_odoo, prov.precio
+            {base}
+            ORDER BY s.handle
+            LIMIT {int(limite)}
+        """)
+        muestra = [{
+            "isbn": h,
+            "titulo": (t or "")[:60],
+            "precio_que_anotamos": vp,
+            "precio_en_la_tienda": float(pt) if pt is not None else None,
+            "referencia": float(pvp) if pvp is not None else None,
+            "catalogo": float(po) if po is not None else None,
+            "proveedor": float(pp) if pp is not None else None,
+        } for h, t, vp, pt, pvp, po, pp in cur.fetchall()]
+
+        return {
+            "status": "ok",
+            "generado_en": datetime.now().isoformat(),
+            "a_cero_en_nuestra_tabla": total,
+            "pero_la_tienda_si_cobra": en_tienda,
+            "tienen_referencia": con_ref,
+            "tienen_precio_de_catalogo": con_cat,
+            "tienen_precio_de_proveedor": con_prov,
+            "sin_precio_en_ningun_sitio": sin_nada,
+            "muestra": muestra,
+        }
+    finally:
+        conn.close()
+
+
 def portadas_de_relleno(dry_run: bool = True, a_borrador: bool = True,
                         limite: int | None = None) -> dict:
     """

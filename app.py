@@ -5935,6 +5935,15 @@ async def shopify_reparar(
     return JSONResponse(content={"status": "started", "accion": "reparar"})
 
 
+@app.get("/api/v1/shopify/precios/faltantes", tags=["Shopify"])
+async def shopify_precios_faltantes(limite: int = Query(20, ge=1, le=200)):
+    """
+    Libros vendibles que estan a 0,00 y de donde podria salir su precio.
+    """
+    import shopify_pub as sp
+    return JSONResponse(content=sp.precios_faltantes(limite=limite))
+
+
 @app.get("/api/v1/shopify/portadas/resumen", tags=["Shopify"])
 async def shopify_portadas_resumen():
     """
