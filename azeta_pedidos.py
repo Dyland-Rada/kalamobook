@@ -4,12 +4,11 @@ El servicio web de AZETA: consultar stock, pedir y anular.
 AZETA es el unico proveedor que no se pide por SINLI, y tiene DOS formas de
 pedido que no son intercambiables:
 
-  - `pedido`            la de toda la vida, a nuestro almacen. Admite dejar
-                        pendientes y reservar.
-  - `pedidoDropShipping` AZETA sirve directamente al cliente final en
-                        nuestro nombre. NO DEJA PENDIENTES NUNCA: lo que no
-                        se pueda reservar, sencillamente no se pide. Por eso
-                        la propia guia recomienda llamar antes en pruebas.
+  - `pedido`            a nuestro almacen de Burriana. Admite dejar
+                        pendientes y reservar. **ES LA QUE SE USA.**
+  - `pedidoDropShipping` AZETA sirve directamente al cliente final. CERRADA
+                        por decision de Kalamo del 07/12/2026; sigue
+                        implementada pero hay que abrirla a proposito.
 
 Hay un tercero, `stock`, que vale oro: la columna stock_disponible de AZETA
 en libros_proveedor esta VACIA porque su fichero de stock llega por CSV y
@@ -60,6 +59,17 @@ TIMEOUT_S = int(os.environ.get("AZETA_WS_TIMEOUT", "45"))
 
 # El cerrojo. Sin esto no sale ni un pedido de verdad por mucho que se pida.
 REAL_PERMITIDO = os.environ.get("AZETA_WS_REAL", "") == "1"
+
+# KALAMO DECIDIO EL 07/12/2026 QUE NO SE USA DROPSHIPPING: todo va a
+# nuestro almacen de Burriana. El servicio sigue implementado porque esta
+# hecho y porque la decision puede volver, pero esta cerrado para que nadie
+# lo llame por descuido. Abrirlo es poner AZETA_WS_DROPSHIPPING=1.
+#
+# No es una preferencia de forma: cambia como funciona el negocio. El
+# dropshipping no deja pendientes, asi que un libro que AZETA no tenga se
+# cae del pedido y el cliente se queda sin el. Con la bolsa, el pendiente
+# se guarda y se sirve despues.
+DROPSHIPPING_PERMITIDO = os.environ.get("AZETA_WS_DROPSHIPPING", "") == "1"
 
 # Anexo de la guia. El -8 no es un fallo: es el acuse de que iba en pruebas.
 ERRORES = {
@@ -279,7 +289,16 @@ def pedido_dropshipping(cliente: dict, lineas: list[dict],
     `cliente` necesita nombre, direccion, codigo_postal, localidad, telefono
     y email: los seis son obligatorios en el esquema, aunque el PDF diga que
     el email no lo es.
+
+    CERRADO desde el 07/12/2026 por decision de Kalamo. Ver
+    DROPSHIPPING_PERMITIDO.
     """
+    if not DROPSHIPPING_PERMITIDO:
+        raise AzetaError(
+            "El dropshipping esta cerrado: Kalamo decidio el 07/12/2026 que"
+            " todo se sirve desde Burriana. Para reabrirlo hace falta"
+            " AZETA_WS_DROPSHIPPING=1, y antes una decision de negocio, no"
+            " un cambio de configuracion.")
     usuario, password = _credenciales()
     if not lineas:
         raise AzetaError("un pedido sin lineas no se manda")
@@ -355,5 +374,8 @@ def configurado() -> dict:
         "credenciales": bool(USUARIO and PASSWORD),
         "origen": ORIGEN or "(sin asignar)",
         "pedidos_reales_permitidos": REAL_PERMITIDO,
+        "dropshipping": "cerrado por decision de Kalamo (07/12/2026)"
+                        if not DROPSHIPPING_PERMITIDO else "abierto",
+        "via": "pedido a almacen (Burriana)",
         "base": BASE,
     }

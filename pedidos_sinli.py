@@ -241,7 +241,11 @@ def registro_detalle(linea: dict, codigo_pedido: str) -> str:
 def registro_dropshipping(envio: dict) -> str:
     """
     Registro 'H': entrega directa al cliente final en nombre de la libreria.
-    Solo tiene sentido con proveedores que sirvan dropshipping.
+
+    HOY NO SE USA. Kalamo decidio el 07/12/2026 que nada va por
+    dropshipping: todo se sirve desde Burriana. Se deja escrito porque la
+    norma lo contempla y la decision puede volver, pero `construir` solo lo
+    añade si alguien le pasa `pedido["dropshipping"]`, y nadie lo hace.
     """
     return (
         "H"
