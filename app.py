@@ -5935,6 +5935,13 @@ async def shopify_reparar(
     return JSONResponse(content={"status": "started", "accion": "reparar"})
 
 
+@app.get("/api/v1/informes/mojibake", tags=["Informes"])
+async def informe_mojibake(limite: int = Query(20, ge=1, le=100)):
+    """Cuantos titulos llevan texto mal decodificado y que secuencias son."""
+    import shopify_pub as sp
+    return JSONResponse(content=sp.mojibake_resumen(limite=limite))
+
+
 @app.get("/api/v1/shopify/precios/faltantes", tags=["Shopify"])
 async def shopify_precios_faltantes(limite: int = Query(20, ge=1, le=200)):
     """

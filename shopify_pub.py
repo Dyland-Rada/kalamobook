@@ -902,6 +902,76 @@ def portadas_resumen() -> dict:
         conn.close()
 
 
+# Los dos rastros que deja un texto mal decodificado. La 'a' con
+# circunflejo y la 'A' con tilde casi nunca aparecen de verdad en un titulo
+# en español o ingles, y cuando aparecen van solas; aqui van siempre
+# pegadas a otro caracter raro.
+# Escritos como codigo y no como caracter a proposito: este fichero
+# viaja a un contenedor y un literal raro se rompe en silencio.
+_MARCAS_MOJIBAKE = (chr(0xE2), chr(0xC3))
+
+
+def mojibake_resumen(limite: int = 20) -> dict:
+    """
+    Cuantos titulos llevan texto mal decodificado y que secuencias son.
+
+    El histograma es lo util: con el se escribe la tabla de equivalencias
+    a partir de los datos y no a ojo. Se midio que NO es una doble
+    codificacion reversible -los bytes 0x80 y 0x99 del apostrofe aparecen
+    cambiados por 0xC7 y 0xD6, no conservados-, asi que no hay conversion
+    automatica que lo deshaga.
+    """
+    ensure_schema()
+    conn = db.get_connection()
+    cur = conn.cursor()
+    marcas = " OR ".join(
+        f"m.name LIKE '%{c}%'" for c in _MARCAS_MOJIBAKE)
+    marcas_s = " OR ".join(
+        f"s.title LIKE '%{c}%'" for c in _MARCAS_MOJIBAKE)
+    out = {"status": "ok", "generado_en": datetime.now().isoformat()}
+    try:
+        db.execute_query(cur, f"""
+            SELECT COUNT(*) FROM odoo_books_mirror m WHERE {marcas}
+        """)
+        out["mirror_afectados"] = int(cur.fetchone()[0])
+
+        db.execute_query(cur, f"""
+            SELECT COUNT(*),
+                   COUNT(*) FILTER (WHERE EXISTS (
+                     SELECT 1 FROM libros_proveedor lp
+                     WHERE lp.isbn = s.handle AND lp.stock_disponible > 0))
+            FROM {TABLA} s
+            WHERE s.estado = 'publicado' AND ({marcas_s})
+        """)
+        pub, vend = (int(x) for x in cur.fetchone())
+        out["publicados_afectados"] = pub
+        out["de_esos_vendibles"] = vend
+
+        # Que secuencias concretas aparecen, para construir la tabla.
+        marca = _MARCAS_MOJIBAKE[0]
+        db.execute_query(cur, f"""
+            SELECT trozo, COUNT(*) AS veces FROM (
+              SELECT SUBSTRING(m.name FROM POSITION('{marca}' IN m.name) FOR 3) AS trozo
+              FROM odoo_books_mirror m
+              WHERE m.name LIKE '%{marca}%'
+            ) t
+            WHERE trozo <> ''
+            GROUP BY trozo ORDER BY veces DESC LIMIT {int(limite)}
+        """)
+        out["secuencias"] = [
+            {"trozo": tr, "codigos": [hex(ord(c)) for c in tr], "veces": int(v)}
+            for tr, v in cur.fetchall()]
+
+        db.execute_query(cur, f"""
+            SELECT m.barcode, m.name FROM odoo_books_mirror m
+            WHERE {marcas} ORDER BY m.barcode LIMIT 10
+        """)
+        out["muestra"] = [{"isbn": b, "titulo": n} for b, n in cur.fetchall()]
+        return out
+    finally:
+        conn.close()
+
+
 def precios_faltantes(limite: int = 20) -> dict:
     """
     De los libros que se pueden vender, cuales estan a 0,00 y de donde
