@@ -28,8 +28,9 @@ import aiohttp
 import db
 
 AZETA_URL = "http://www.azetadistribuciones.es/servicios_web/stock.php"
-AZETA_USER = os.environ.get("AZETA_USER", "120153")
-AZETA_PASS = os.environ.get("AZETA_PASS", "jalta4b")
+# Credenciales solo en el entorno del servidor, nunca en el codigo.
+AZETA_USER = os.environ.get("AZETA_USER", "")
+AZETA_PASS = os.environ.get("AZETA_PASS", "")
 AZETA_PROVEEDOR_EMAIL = "info@azetadistribuciones.es"
 AZETA_PROVEEDOR_ID = 1  # id en tabla proveedores (AZETA DISTRIBUCIONES)
 

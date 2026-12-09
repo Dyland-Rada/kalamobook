@@ -26,7 +26,7 @@ populé esa columna para AZETA.
 ## El endpoint HTTP de AZETA
 
 ```
-GET http://www.azetadistribuciones.es/servicios_web/stock.php?fr_usuario=120153&fr_clave=jalta4b
+GET http://www.azetadistribuciones.es/servicios_web/stock.php?fr_usuario=$AZETA_USER&fr_clave=$AZETA_PASS
 ```
 
 Devuelve CSV simple, separador `;`:
@@ -55,7 +55,7 @@ Cada hora, antes de la rutina principal del sync:
 ```python
 def fetch_azeta_stock():
     url = "http://www.azetadistribuciones.es/servicios_web/stock.php"
-    params = {"fr_usuario": "120153", "fr_clave": "jalta4b"}
+    params = {"fr_usuario": os.environ["AZETA_USER"], "fr_clave": os.environ["AZETA_PASS"]}
     resp = requests.get(url, params=params, timeout=60)
     resp.raise_for_status()
     rows = []

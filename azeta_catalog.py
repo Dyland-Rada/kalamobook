@@ -32,8 +32,9 @@ import aiohttp
 import db
 
 CATALOG_URL = "https://www.azetadistribuciones.es/servicios_web/csv_parcial.php"
-AZETA_USER = os.environ.get("AZETA_USER", "120153")
-AZETA_PASS = os.environ.get("AZETA_PASS", "jalta4b")
+# Credenciales solo en el entorno del servidor, nunca en el codigo.
+AZETA_USER = os.environ.get("AZETA_USER", "")
+AZETA_PASS = os.environ.get("AZETA_PASS", "")
 
 CSV_COLUMNS = [
     "Titulo", "Autor", "Idioma", "Ean", "Codigo", "Editorial",

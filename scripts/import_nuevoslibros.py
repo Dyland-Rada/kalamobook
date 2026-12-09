@@ -4,7 +4,7 @@ Helper local para subir los 4 XLSX de nuevoslibros/ al endpoint del server.
 Uso (desde la raiz del repo):
     python scripts/import_nuevoslibros.py \
         --base-url https://tu-dominio-B \
-        --user KalamoAdminstgre \
+        --user tu-usuario \
         --password tu-password
 
 Sube los archivos uno por uno en serie (el server solo permite 1 import
