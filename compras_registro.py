@@ -424,6 +424,7 @@ def _armar_fichero(cur, pedido_id: int, transmision: int) -> dict:
         FROM lineas_pedido WHERE pedido_id = ? ORDER BY id
     """, (pedido_id,))
     lineas = [{"isbn": i, "ean": e, "titulo": t or "", "cantidad": c,
+               "precio_con_iva": (pc / 100) if pc else None,
                "quiere_pendientes": qp, "origen": o or "C"}
               for i, e, t, c, pc, qp, o in cur.fetchall()]
     f = pedidos_sinli.construir(
@@ -536,26 +537,28 @@ def listar(estado: str | None = None, proveedor: str | None = None,
             params.append(proveedor)
         donde = ("WHERE " + " AND ".join(filtros)) if filtros else ""
         db.execute_query(cur, f"""
+            WITH l AS (
+                SELECT pedido_id, COUNT(*) AS n, SUM(cantidad) AS uds,
+                       SUM(cantidad * precio_con_iva) AS imp
+                FROM lineas_pedido GROUP BY pedido_id
+            ), o AS (
+                SELECT pedido_id, MIN(fecha_venta) AS primera
+                FROM compras_origen GROUP BY pedido_id
+            )
             SELECT p.id, p.codigo_pedido, p.estado, p.fecha_pedido, p.notas,
                    p.enviado_en, p.creado_en, p.actualizado_en,
                    x.proveedor_email, x.transmision, x.fichero, pr.nombre,
                    COALESCE(NULLIF(pr.codigo_sinli, ''), x.codigo_sinli),
-                   x.generado_en,
-                   (SELECT COUNT(*) FROM lineas_pedido l WHERE l.pedido_id = p.id),
-                   (SELECT COALESCE(SUM(l.cantidad), 0) FROM lineas_pedido l
-                     WHERE l.pedido_id = p.id),
-                   (SELECT COALESCE(SUM(l.cantidad * l.precio_con_iva), 0)
-                      FROM lineas_pedido l WHERE l.pedido_id = p.id),
-                   (SELECT MIN(o.fecha_venta) FROM compras_origen o
-                     WHERE o.pedido_id = p.id)
+                   x.generado_en, COALESCE(l.n, 0), COALESCE(l.uds, 0),
+                   COALESCE(l.imp, 0), o.primera
             FROM pedidos p
-            LEFT JOIN compras_pedido_extra x ON x.pedido_id = p.id
+            JOIN compras_pedido_extra x ON x.pedido_id = p.id
             LEFT JOIN proveedores pr ON pr.id = p.proveedor_id
+            LEFT JOIN l ON l.pedido_id = p.id
+            LEFT JOIN o ON o.pedido_id = p.id
             {donde}
             ORDER BY CASE p.estado WHEN 'borrador' THEN 0 ELSE 1 END,
-                     (SELECT COALESCE(SUM(l.cantidad), 0) FROM lineas_pedido l
-                       WHERE l.pedido_id = p.id) DESC,
-                     p.id DESC
+                     COALESCE(l.uds, 0) DESC, p.id DESC
             LIMIT ?
         """, tuple(params) + (limit,))
         pedidos = []
