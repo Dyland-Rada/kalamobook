@@ -242,6 +242,12 @@ def registrar(plan: dict, dry_run: bool = True) -> dict:
                                "unidades": sum(o["unidades"] for o in origen)})
             if not lineas:
                 continue
+            if not prov.get("id"):
+                # proveedor_id es NOT NULL y apuntar a otro seria mentir.
+                salida["avisos"].append(
+                    f"{email}: no esta en la tabla proveedores; sus "
+                    f"{len(lineas)} lineas no se guardan como pedido.")
+                continue
 
             codigo = _codigo(cur, hoy)
             cur.execute("SELECT nextval('sinli_transmision_seq')")
@@ -307,7 +313,7 @@ def registrar(plan: dict, dry_run: bool = True) -> dict:
                         "origen_pedido", "creado_en"]
                 vals = [pedido_id, l["isbn"], l["isbn"],
                         (l.get("titulo") or "")[:500], l["unidades"],
-                        _centimos(l.get("precio_con_iva")), pendientes, "C",
+                        _centimos(l.get("precio_con_iva")) or 0, pendientes, "C",
                         datetime.now()]
                 if lid is not None:
                     cols.insert(0, "id")
