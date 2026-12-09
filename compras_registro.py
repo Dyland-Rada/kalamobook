@@ -149,6 +149,56 @@ def ya_pedidas() -> set:
         conn.close()
 
 
+# Documentos de trabajo: el buzon que los manda es con el que se opera.
+# AZETA tiene dos: LIB01192 (albaranes, estados, facturas) y L0002703, que
+# solo manda el catalogo (LIBROS). El pedido va al primero.
+_OPERATIVOS = ("ENVIO", "ESTADO", "FACTUL", "ABONO", "CAMPRE", "CEGALD")
+
+
+def codigos_sinli(emails: list[str]) -> dict:
+    """
+    El codigo SINLI de cada proveedor, sacado de los ficheros que nos manda.
+
+    `proveedores.codigo_sinli` esta vacio en todos (09/12/2026), pero cada
+    correo SINLI lleva el codigo del remitente en el asunto:
+    ESFANDE<remitente>ESFANDE<destino><documento><version>FANDE. Server A
+    guarda ese asunto en sinli_auditoria. Se prefiere el buzon que manda
+    documentos de trabajo y, a igualdad, el que mas manda.
+    """
+    if not emails:
+        return {}
+    conn = db.get_connection()
+    cur = conn.cursor()
+    try:
+        marcas = ", ".join("?" for _ in emails)
+        oper = ", ".join("?" for _ in _OPERATIVOS)
+        db.execute_query(cur, f"""
+            SELECT email_canonico, codigo,
+                   SUM(CASE WHEN file_type IN ({oper}) THEN 1 ELSE 0 END) AS op,
+                   COUNT(*) AS total, MAX(procesado_en) AS ultimo
+            FROM (
+                SELECT email_canonico, file_type, procesado_en,
+                       SUBSTRING(email_asunto FROM 'ESFANDE *([A-Z0-9]{{8}}) *ESFANDE') AS codigo
+                FROM sinli_auditoria
+                WHERE email_canonico IN ({marcas})
+            ) t
+            WHERE codigo IS NOT NULL AND codigo <> ?
+            GROUP BY email_canonico, codigo
+            ORDER BY email_canonico, op DESC, total DESC
+        """, tuple(_OPERATIVOS) + tuple(emails)
+             + (os.environ.get("SINLI_CODIGO", "L0005116"),))
+        out = {}
+        for email, codigo, op, total, ultimo in cur.fetchall():
+            out.setdefault(email, {"codigo_sinli": codigo, "ficheros": total,
+                                   "ultimo": str(ultimo) if ultimo else None,
+                                   "otros": []})
+            if out[email]["codigo_sinli"] != codigo:
+                out[email]["otros"].append(codigo)
+        return out
+    finally:
+        conn.close()
+
+
 def _proveedores(emails: list[str]) -> dict:
     if not emails:
         return {}
@@ -160,10 +210,18 @@ def _proveedores(emails: list[str]) -> dict:
             SELECT id, email_sinli, codigo_sinli, nombre
             FROM proveedores WHERE email_sinli IN ({marcas})
         """, tuple(emails))
-        return {r[1]: {"id": r[0], "email": r[1], "codigo_sinli": r[2],
-                       "nombre": r[3]} for r in cur.fetchall()}
+        out = {r[1]: {"id": r[0], "email": r[1], "codigo_sinli": r[2],
+                      "nombre": r[3], "codigo_de": "proveedores" if r[2] else None}
+               for r in cur.fetchall()}
     finally:
         conn.close()
+    faltan = [e for e in emails if not (out.get(e) or {}).get("codigo_sinli")]
+    if faltan:
+        for email, c in codigos_sinli(faltan).items():
+            out.setdefault(email, {"id": None, "email": email, "nombre": None})
+            out[email]["codigo_sinli"] = c["codigo_sinli"]
+            out[email]["codigo_de"] = "asunto de sus ficheros SINLI"
+    return out
 
 
 def _centimos(v):
@@ -347,6 +405,8 @@ def registrar(plan: dict, dry_run: bool = True) -> dict:
                 "proveedor_email": email,
                 "proveedor": prov.get("nombre") or g.get("nombre"),
                 "transmision": transmision,
+                "codigo_sinli": prov.get("codigo_sinli"),
+                "codigo_de": prov.get("codigo_de"),
                 "fichero": fichero.get("nombre_fichero") if fichero else None,
                 "lineas": len(lineas), "unidades": unidades,
                 "llega_al_minimo": g.get("llega_al_minimo"),

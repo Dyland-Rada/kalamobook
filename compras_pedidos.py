@@ -184,21 +184,9 @@ def agrupar(pedidos: list[dict], excluir: set | None = None) -> dict:
 
 
 def _datos_proveedor(emails: list[str]) -> dict:
-    """codigo_sinli, email_sinli y nombre de cada proveedor del plan."""
-    if not emails:
-        return {}
-    conn = db.get_connection()
-    cur = conn.cursor()
-    try:
-        marcas = ", ".join("?" for _ in emails)
-        db.execute_query(cur, f"""
-            SELECT email_sinli, codigo_sinli, nombre
-            FROM proveedores WHERE email_sinli IN ({marcas})
-        """, tuple(emails))
-        return {e: {"email": e, "codigo_sinli": c, "nombre": n}
-                for e, c, n in cur.fetchall()}
-    finally:
-        conn.close()
+    """codigo_sinli, email y nombre de cada proveedor del plan."""
+    import compras_registro
+    return compras_registro._proveedores(emails)
 
 
 def plan_desde_pedidos(preferencia: list[str] | None = None,

@@ -3712,6 +3712,30 @@ async def compras_registro_esquema():
             "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
 
 
+@app.get("/api/v1/compras/codigos-sinli", tags=["Compras"])
+async def compras_codigos_sinli():
+    """El codigo SINLI de cada proveedor, sacado del asunto de sus ficheros."""
+    import compras_registro
+
+    def _hacer():
+        conn = dbmod.get_connection()
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT email_sinli, nombre, codigo_sinli FROM proveedores")
+            provs = cur.fetchall()
+        finally:
+            conn.close()
+        cods = compras_registro.codigos_sinli([p[0] for p in provs if p[0]])
+        return {"status": "ok", "proveedores": [{
+            "proveedor_email": e, "nombre": n, "en_tabla": c,
+            **(cods.get(e) or {"codigo_sinli": None})} for e, n, c in provs]}
+    try:
+        return JSONResponse(content=jsonable_encoder(await asyncio.to_thread(_hacer)))
+    except Exception as e:
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
+
+
 @app.post("/api/v1/compras/registrar", tags=["Compras"])
 async def compras_registrar(
     dry_run: bool = Query(True, description="Simulacro: lo hace todo y lo deshace"),
