@@ -1,35 +1,37 @@
 """
-De los pedidos de clientes sin servir a los ficheros de pedido a proveedor.
+De las ventas sin servir a los ficheros de pedido a proveedor.
 
 Es la punta que faltaba. `seleccion_proveedor` ya sabia a quien comprarle
 cada libro y `pedidos_sinli` ya sabia armar el fichero, pero habia que
 darles la lista de ISBN a mano. Esto la saca de donde esta de verdad: lo
-que los clientes han comprado en la tienda y nadie ha servido todavia.
+que los clientes han comprado y nadie ha servido todavia.
 
-NO ENVIA NADA, y no es una limitacion temporal que se me haya olvidado:
-hoy somos solo receptores de SINLI. No estamos dados de alta como emisores
-en ningun proveedor, asi que aunque hubiera envio no habria a donde mandarlo.
-Esto deja los ficheros listos para mirarlos y para enseñarselos al
-proveedor cuando pida una muestra.
+LA ENTRADA ES ODOO, NO SHOPIFY. El documento 09 dice "pedido confirmado en
+Odoo (web, AbeBooks, Fnac o Casa del Libro)": Shopify es solo uno de los
+cuatro canales. Y ademas la app de Shopify del backend no tiene permiso
+read_orders, asi que leer de alli fallaba con ACCESS_DENIED (09/12/2026).
+Cuenta como vendido un sale.order en estado `sale`; los borradores de
+AbeBooks (`draft`) aun no son venta y no entran.
+
+NO ENVIA NADA. Hoy somos solo receptores de SINLI. Esto arma el plan y,
+con `compras_registro`, lo deja guardado como pedido en borrador.
 
 SOLO LO NUEVO, y esto es una regla de negocio, no una precaucion mia. La
 cola de pedidos sin servir arrastra meses (el mas antiguo es de agosto) y
 esa cola NO se compra: se resuelve a mano. Aqui solo entra lo que se vende
-a partir de la fecha de puesta en marcha.
+a partir de la fecha de puesta en marcha (`COMPRAS_DESDE`), por dia.
 
-El corte es por DIA, no por hora. El filtro de fechas de Shopify respeta el
-dia pero ignora la hora que le pongas, asi que "desde las 14:00" no existe:
-si se arranca a media tarde, o se acepta lo que ya se haya vendido hoy, o
-se pone la fecha de mañana.
+Y NADA DOS VECES. Una linea de venta que ya tiene pedido a proveedor vivo
+no vuelve a salir en el plan (ver `compras_registro.ya_pedidas`).
 """
 
+import asyncio
 import os
 from datetime import datetime, timezone
 
 import db
 import pedidos_sinli
 import seleccion_proveedor
-import shopify_api
 
 # Nuestro buzon SINLI, del documento 09 de 30/11/2026. En el entorno por si
 # cambia, pero con valor por defecto para que funcione sin configurar nada.
@@ -42,27 +44,14 @@ NUESTRO_NOMBRE = os.environ.get("SINLI_NOMBRE", "KALAMO BOOKS")
 # arrancar sin fecha: desde luego no "comprate los atrasos de cuatro meses".
 DESDE = os.environ.get("COMPRAS_DESDE", "")
 
-_CONSULTA = """
-query($cursor: String, $filtro: String) {
-  orders(first: 100, after: $cursor, query: $filtro, sortKey: CREATED_AT) {
-    pageInfo { hasNextPage endCursor }
-    nodes {
-      id
-      name
-      createdAt
-      lineItems(first: 100) {
-        pageInfo { hasNextPage }
-        nodes { id title quantity unfulfilledQuantity sku }
-      }
-    }
-  }
-}
-"""
+_PAGINA = 2000
 
 
 def _dias(iso: str) -> int:
     try:
         t = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
         return max(0, (datetime.now(timezone.utc) - t).days)
     except Exception:
         return -1
@@ -85,77 +74,112 @@ def corte(desde=None) -> str:
                          " (se espera AAAA-MM-DD)")
 
 
-def pedidos_sin_servir(desde=None, maximo_paginas: int = 20) -> dict:
+async def _leer_odoo(corta: str) -> dict:
+    from odoo_client import OdooClient
+    dominio = [["order_id.state", "=", "sale"],
+               ["order_id.date_order", ">=", f"{corta} 00:00:00"],
+               ["display_type", "=", False]]
+    async with OdooClient(timeout=120) as o:
+        lineas, offset = [], 0
+        while True:
+            pagina = await o.search_read(
+                "sale.order.line", dominio,
+                ["order_id", "product_id", "product_uom_qty",
+                 "qty_delivered", "name"],
+                offset=offset, limit=_PAGINA, order="id")
+            lineas.extend(pagina)
+            if len(pagina) < _PAGINA:
+                break
+            offset += _PAGINA
+        pids = sorted({l["product_id"][0] for l in lineas if l.get("product_id")})
+        oids = sorted({l["order_id"][0] for l in lineas if l.get("order_id")})
+        productos, ventas = {}, {}
+        for i in range(0, len(pids), 1000):
+            for p in await o.read("product.product", pids[i:i + 1000],
+                                  ["barcode", "default_code", "type"]):
+                productos[p["id"]] = p
+        for i in range(0, len(oids), 1000):
+            for v in await o.read("sale.order", oids[i:i + 1000],
+                                  ["name", "date_order", "x_canal"]):
+                ventas[v["id"]] = v
+    return {"lineas": lineas, "productos": productos, "ventas": ventas}
+
+
+def pedidos_sin_servir(desde=None) -> dict:
     """
     Lo que se ha vendido desde la puesta en marcha y nadie ha servido.
 
-    Cuenta `unfulfilledQuantity` y no `quantity`: un pedido servido a
-    medias solo necesita que se compre lo que falta.
+    Cuenta lo que falta por entregar (`product_uom_qty - qty_delivered`),
+    no lo vendido: un pedido servido a medias solo necesita lo que falta.
+    Los servicios (gastos de envio) no son libros y no salen.
     """
     corta = corte(desde)
-    filtro = ("fulfillment_status:unfulfilled AND status:open"
-              f" AND created_at:>={corta}")
-    pedidos, cursor, paginas, truncadas = [], None, 0, []
-    while paginas < maximo_paginas:
-        r = shopify_api.graphql(_CONSULTA, {"cursor": cursor,
-                                            "filtro": filtro})
-        bloque = (((r or {}).get("data") or {}).get("orders") or {})
-        for o in bloque.get("nodes") or []:
-            li = o.get("lineItems") or {}
-            if (li.get("pageInfo") or {}).get("hasNextPage"):
-                truncadas.append(o.get("name"))
-            lineas = []
-            for l in li.get("nodes") or []:
-                uds = int(l.get("unfulfilledQuantity") or 0)
-                if uds <= 0:
-                    continue
-                lineas.append({
-                    "isbn": str(l.get("sku") or "").strip(),
-                    "titulo": l.get("title") or "",
-                    "unidades": uds,
-                    "es_isbn": _es_isbn(l.get("sku")),
-                })
-            if lineas:
-                pedidos.append({
-                    "pedido": o.get("name"),
-                    "creado_en": o.get("createdAt"),
-                    "dias": _dias(o.get("createdAt")),
-                    "lineas": lineas,
-                })
-        pagina = bloque.get("pageInfo") or {}
-        paginas += 1
-        if not pagina.get("hasNextPage"):
-            break
-        cursor = pagina.get("endCursor")
-    return {"pedidos": pedidos, "paginas": paginas,
-            "lineas_truncadas": truncadas, "desde": corta}
+    crudo = asyncio.run(_leer_odoo(corta))
+    porventa: dict[int, dict] = {}
+    for l in crudo["lineas"]:
+        falta = int(round((l.get("product_uom_qty") or 0)
+                          - (l.get("qty_delivered") or 0)))
+        if falta <= 0 or not l.get("product_id") or not l.get("order_id"):
+            continue
+        prod = crudo["productos"].get(l["product_id"][0]) or {}
+        if prod.get("type") == "service":
+            continue
+        codigo = str(prod.get("barcode") or prod.get("default_code") or "").strip()
+        venta = crudo["ventas"].get(l["order_id"][0]) or {}
+        v = porventa.setdefault(l["order_id"][0], {
+            "pedido": venta.get("name") or l["order_id"][1],
+            "canal": venta.get("x_canal") or None,
+            "creado_en": venta.get("date_order"),
+            "dias": _dias(venta.get("date_order")),
+            "lineas": [],
+        })
+        v["lineas"].append({
+            "linea_venta": l["id"],
+            "isbn": codigo,
+            "titulo": l.get("name") or "",
+            "unidades": falta,
+            "es_isbn": _es_isbn(codigo),
+        })
+    return {"pedidos": sorted(porventa.values(), key=lambda p: p["pedido"]),
+            "desde": corta, "fuente": "odoo"}
 
 
-def agrupar(pedidos: list[dict]) -> dict:
+def agrupar(pedidos: list[dict], excluir: set | None = None) -> dict:
     """
     Suma por ISBN lo que hay que comprar, y aparta lo que no se puede.
 
     Un mismo libro pedido por tres clientes es una sola linea de tres
     unidades en el pedido al proveedor, pero hay que poder volver atras y
-    decir de que pedidos sale: por eso cada ISBN se lleva su lista.
+    decir de que ventas sale: por eso cada ISBN se lleva su lista, con el
+    id de la linea de venta, que es la llave de la idempotencia.
+
+    `excluir`: ids de lineas de venta que ya tienen pedido a proveedor.
     """
+    excluir = excluir or set()
     porisbn: dict[str, dict] = {}
-    sin_isbn = []
+    sin_isbn, ya_pedidas = [], 0
     for p in pedidos:
         for l in p["lineas"]:
-            marca = {"pedido": p["pedido"], "dias": p["dias"],
-                     "unidades": l["unidades"], "titulo": l["titulo"]}
+            if l.get("linea_venta") in excluir:
+                ya_pedidas += 1
+                continue
+            marca = {"pedido": p["pedido"], "canal": p.get("canal"),
+                     "dias": p["dias"], "unidades": l["unidades"],
+                     "titulo": l["titulo"],
+                     "linea_venta": l.get("linea_venta")}
             if not l["es_isbn"]:
                 sin_isbn.append(dict(marca, sku=l["isbn"]))
                 continue
             g = porisbn.setdefault(l["isbn"], {
                 "isbn": l["isbn"], "titulo": l["titulo"],
-                "unidades": 0, "pedidos": []})
+                "unidades": 0, "pedidos": [], "origen": []})
             g["unidades"] += l["unidades"]
             g["pedidos"].append(p["pedido"])
+            g["origen"].append(marca)
     return {
         "a_comprar": sorted(porisbn.values(), key=lambda x: x["isbn"]),
         "apartados_sin_isbn": sin_isbn,
+        "lineas_ya_pedidas": ya_pedidas,
     }
 
 
@@ -190,7 +214,8 @@ def plan_desde_pedidos(preferencia: list[str] | None = None,
     mas rapido y es lo que quiere una pantalla.
     """
     crudo = pedidos_sin_servir(desde)
-    agrupado = agrupar(crudo["pedidos"])
+    import compras_registro
+    agrupado = agrupar(crudo["pedidos"], compras_registro.ya_pedidas())
     lineas = [{"isbn": g["isbn"], "unidades": g["unidades"]}
               for g in agrupado["a_comprar"]]
 
@@ -199,15 +224,12 @@ def plan_desde_pedidos(preferencia: list[str] | None = None,
         "generado_en": datetime.now().isoformat(),
         "enviado": False,
         "desde": crudo["desde"],
+        "fuente": crudo["fuente"],
         "pedidos_sin_servir": len(crudo["pedidos"]),
         "titulos_a_comprar": len(lineas),
         "unidades_a_comprar": sum(l["unidades"] for l in lineas),
         **agrupado,
     }
-    if crudo["lineas_truncadas"]:
-        salida.setdefault("avisos", []).append(
-            "Pedidos con mas de 100 lineas, leidas solo las primeras: "
-            + ", ".join(crudo["lineas_truncadas"][:5]))
     if not lineas:
         salida["por_proveedor"] = []
         return salida
@@ -221,11 +243,12 @@ def plan_desde_pedidos(preferencia: list[str] | None = None,
 
     # De cada ISBN, de que pedidos de cliente sale. Sin esto el pedido al
     # proveedor es un numero sin origen y no se puede defender.
-    origen = {g["isbn"]: g["pedidos"] for g in agrupado["a_comprar"]}
+    origen = {g["isbn"]: g["origen"] for g in agrupado["a_comprar"]}
     titulos = {g["isbn"]: g["titulo"] for g in agrupado["a_comprar"]}
     for grupo in salida["por_proveedor"]:
         for l in grupo.get("lineas") or []:
-            l["de_los_pedidos"] = origen.get(l["isbn"], [])
+            l["origen"] = origen.get(l["isbn"], [])
+            l["de_los_pedidos"] = [o["pedido"] for o in l["origen"]]
             l["titulo"] = titulos.get(l["isbn"], "")
 
     if con_ficheros:

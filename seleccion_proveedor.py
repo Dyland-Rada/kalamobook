@@ -472,7 +472,9 @@ def elegir_lote(lineas: list[dict], preferencia: list[str] | None = None,
             })
             g["lineas"].append({"isbn": isbn, "unidades": uds,
                                 "cantidad_confirmada":
-                                    r["elegido"]["cantidad_confirmada"]})
+                                    r["elegido"]["cantidad_confirmada"],
+                                "precio_con_iva":
+                                    r["elegido"]["precio_con_iva"]})
             g["unidades"] += uds
             pvp = r["elegido"]["precio_con_iva"]
             if pvp:
