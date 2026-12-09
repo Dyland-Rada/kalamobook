@@ -250,8 +250,16 @@ def registrar(plan: dict, dry_run: bool = True) -> dict:
                 continue
 
             codigo = _codigo(cur, hoy)
-            cur.execute("SELECT nextval('sinli_transmision_seq')")
-            transmision = cur.fetchone()[0]
+            if dry_run:
+                # nextval no se deshace con el rollback: en simulacro se mira
+                # cual tocaria sin gastar el numero.
+                cur.execute("SELECT last_value, is_called FROM sinli_transmision_seq")
+                ultimo, usado = cur.fetchone()
+                simuladas = sum(1 for _ in salida["pedidos"])
+                transmision = (ultimo + 1 if usado else ultimo) + simuladas
+            else:
+                cur.execute("SELECT nextval('sinli_transmision_seq')")
+                transmision = cur.fetchone()[0]
             pendientes = "S" if email.lower() in PENDIENTES_SI else "N"
 
             fichero, error = None, None
