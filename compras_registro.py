@@ -1,30 +1,29 @@
 """
-Lo que pedimos a los proveedores, guardado.
+Lo que pedimos a los proveedores, guardado. Funciona como una BOLSA.
 
 Hasta aqui sabiamos todo de lo que nos mandan (albaranes, facturas, estados)
-y nada de lo que pedimos: `compras_pedidos` armaba los ficheros y no dejaba
-rastro. Este modulo escribe cada pedido en `pedidos` + `lineas_pedido`, las
-tablas del PEDIDO v07 que llevaban meses vacias esperando al emisor.
+y nada de lo que pedimos. Este modulo escribe lo que se pide en `pedidos` +
+`lineas_pedido`, las tablas del PEDIDO v07 que llevaban meses vacias.
 
-Con eso salen cuatro cosas que no existian:
+El ciclo, pensado para servirlo todo desde Burriana:
 
-1. IDEMPOTENCIA. Cada linea de pedido a proveedor guarda de que lineas de
-   venta de Odoo sale (`compras_origen`). Una linea de venta con pedido vivo
-   no vuelve a entrar en el plan aunque el proceso corra diez veces.
-2. LA BOLSA. Los pedidos en `borrador` por proveedor son lo que el panel
-   pinta como columnas con tarjetas.
-3. CONCILIACION pedido <-> albaran (punto 6 del acta): por ISBN y proveedor
-   contra `sinli_envios`.
-4. EL NUMERO DE TRANSMISION SINLI sale de una secuencia de la base y no del
-   indice del lote, que se reiniciaba cada dia y repetia numeros.
+  1. RECOGER. Las ventas confirmadas en Odoo que nadie ha pedido todavia se
+     reparten por proveedor y se suman a la bolsa de cada uno: un pedido en
+     estado `borrador`, uno solo abierto por proveedor. Se puede recoger diez
+     veces al dia; una linea de venta ya recogida no vuelve a entrar.
+  2. GENERAR. Cuando se decide que una bolsa sale (porque llega al minimo, o
+     porque toca), se le asigna el numero de transmision SINLI, se arma el
+     fichero PEDIDO v07 y pasa a `generado`. Desde ese momento es inmutable:
+     lo siguiente que se venda abre una bolsa nueva.
+  3. ENVIAR. Todavia no existe. `generado` es exactamente "listo para mandar".
 
-`pedidos` y `lineas_pedido` son de supabase_admin: se puede INSERT/UPDATE
-pero NO ALTER. Lo que falta en ellas (el enlace con la venta, el email del
-proveedor, la transmision) va en tablas propias, como la pausa de
-proveedores.
+Por que asi y no un pedido por corrida: AZETA tiene minimo de 150 EUR netos
+y los demas lo agradecen igual. Un pedido por corrida mandaria diez pedidos
+de dos libros al dia al mismo proveedor.
 
-NO ENVIA NADA. Un pedido nace en `borrador` con su fichero SINLI dentro.
-Pasar a `enviado` sera cosa del emisor cuando exista.
+Lo que falta en las tablas de supabase_admin (sin ALTER posible) va en las
+nuestras: `compras_pedido_extra` (email del proveedor, transmision, fichero)
+y `compras_origen` (de que linea de venta sale cada unidad: idempotencia).
 """
 import json
 import os
@@ -33,17 +32,17 @@ from datetime import date, datetime
 import db
 import pedidos_sinli
 
-ESTADOS = ("borrador", "enviado", "confirmado", "servido_parcial",
-           "servido", "anulado")
-VIVOS = ("borrador", "enviado", "confirmado", "servido_parcial")
+ESTADOS = ("borrador", "generado", "enviado", "confirmado",
+           "servido_parcial", "servido", "anulado")
+VIVOS = ("borrador", "generado", "enviado", "confirmado", "servido_parcial")
 
 # Proveedores a los que se les pide que guarden pendientes (S en la linea).
-# Vacio = a nadie, que es lo que hacia el codigo hasta hoy. La lista la
-# decide Kalamo, no el codigo: el documento 09 propone sin pendientes solo
-# AZETA, Disbook, Anaya y Penguin, pero no esta confirmado.
+# Vacio = a nadie. La lista la decide Kalamo, no el codigo.
 PENDIENTES_SI = {e.strip().lower() for e in
                  os.environ.get("COMPRAS_PENDIENTES_SI", "").split(",")
                  if e.strip()}
+
+CERROJO = 7151116
 
 _DDL = (
     """
@@ -58,6 +57,8 @@ _DDL = (
         creado_en TIMESTAMP DEFAULT NOW()
     )
     """,
+    "ALTER TABLE compras_pedido_extra ADD COLUMN IF NOT EXISTS generado_en TIMESTAMP",
+    "ALTER TABLE compras_pedido_extra ADD COLUMN IF NOT EXISTS codigo_sinli TEXT",
     """
     CREATE TABLE IF NOT EXISTS compras_origen (
         id SERIAL PRIMARY KEY,
@@ -71,13 +72,13 @@ _DDL = (
         creado_en TIMESTAMP DEFAULT NOW()
     )
     """,
+    "ALTER TABLE compras_origen ADD COLUMN IF NOT EXISTS fecha_venta TIMESTAMP",
     "CREATE INDEX IF NOT EXISTS compras_origen_venta ON compras_origen (linea_venta)",
     "CREATE INDEX IF NOT EXISTS compras_origen_pedido ON compras_origen (pedido_id)",
     "CREATE SEQUENCE IF NOT EXISTS sinli_transmision_seq START 1",
 )
 
 _schema_ok = False
-_ids_con_defecto: dict[str, bool] = {}
 
 
 def ensure_schema():
@@ -89,13 +90,6 @@ def ensure_schema():
     try:
         for sql in _DDL:
             cur.execute(sql)
-        for t in ("pedidos", "lineas_pedido"):
-            db.execute_query(cur, """
-                SELECT column_default FROM information_schema.columns
-                WHERE table_name = ? AND column_name = 'id'
-            """, (t,))
-            r = cur.fetchone()
-            _ids_con_defecto[t] = bool(r and r[0])
         conn.commit()
         _schema_ok = True
     finally:
@@ -103,7 +97,7 @@ def ensure_schema():
 
 
 def esquema() -> dict:
-    """Columnas, defectos y restricciones reales de las dos tablas."""
+    """Columnas, defectos y restricciones reales de las tablas del registro."""
     ensure_schema()
     conn = db.get_connection()
     cur = conn.cursor()
@@ -132,19 +126,22 @@ def esquema() -> dict:
         conn.close()
 
 
+def _vivas(cur) -> set:
+    marcas = ", ".join("?" for _ in VIVOS)
+    db.execute_query(cur, f"""
+        SELECT DISTINCT o.linea_venta FROM compras_origen o
+        JOIN pedidos p ON p.id = o.pedido_id WHERE p.estado IN ({marcas})
+    """, VIVOS)
+    return {r[0] for r in cur.fetchall()}
+
+
 def ya_pedidas() -> set:
-    """Lineas de venta de Odoo que ya tienen un pedido a proveedor vivo."""
+    """Lineas de venta de Odoo que ya estan en una bolsa o pedido vivo."""
     ensure_schema()
     conn = db.get_connection()
     cur = conn.cursor()
     try:
-        marcas = ", ".join("?" for _ in VIVOS)
-        db.execute_query(cur, f"""
-            SELECT DISTINCT o.linea_venta
-            FROM compras_origen o JOIN pedidos p ON p.id = o.pedido_id
-            WHERE p.estado IN ({marcas})
-        """, VIVOS)
-        return {r[0] for r in cur.fetchall()}
+        return _vivas(cur)
     finally:
         conn.close()
 
@@ -231,61 +228,64 @@ def _centimos(v):
         return None
 
 
-def _siguiente_id(cur, tabla: str) -> int | None:
-    """Solo si la tabla no trae secuencia propia en el id."""
-    if _ids_con_defecto.get(tabla, True):
-        return None
-    db.execute_query(cur, f"SELECT COALESCE(MAX(id), 0) + 1 FROM {tabla}")
-    return cur.fetchone()[0]
+def _emisor() -> dict:
+    return {"codigo_sinli": os.environ.get("SINLI_CODIGO", "L0005116"),
+            "email": os.environ.get("SINLI_EMAIL", "kalamo.web@gmail.com"),
+            "nombre": os.environ.get("SINLI_NOMBRE", "KALAMO BOOKS")}
 
 
 def _codigo(cur, hoy: date) -> str:
     """KB + AAMMDD + nn: diez caracteres, lo que cabe en el campo SINLI."""
     base = "KB" + hoy.strftime("%y%m%d")
+    db.execute_query(cur, "SELECT codigo_pedido FROM pedidos WHERE codigo_pedido LIKE ?",
+                     (base + "__",))
+    usados = {r[0] for r in cur.fetchall()}
+    for n in range(1, 100):
+        if f"{base}{n:02d}" not in usados:
+            return f"{base}{n:02d}"
+    raise RuntimeError("mas de 99 pedidos en el dia: el codigo no cabe")
+
+
+def _bolsa_abierta(cur, email: str):
     db.execute_query(cur, """
-        SELECT COUNT(*) FROM pedidos WHERE codigo_pedido LIKE ?
-    """, (base + "__",))
-    n = cur.fetchone()[0] + 1
-    if n > 99:
-        raise RuntimeError("mas de 99 pedidos en el dia: el codigo no cabe")
-    return f"{base}{n:02d}"
+        SELECT p.id, p.codigo_pedido FROM pedidos p
+        JOIN compras_pedido_extra x ON x.pedido_id = p.id
+        WHERE x.proveedor_email = ? AND p.estado = 'borrador'
+        ORDER BY p.id LIMIT 1
+    """, (email,))
+    return cur.fetchone()
 
 
-def registrar(plan: dict, dry_run: bool = True) -> dict:
+def recoger(plan: dict, dry_run: bool = True) -> dict:
     """
-    Guarda como pedido en `borrador` cada grupo de `plan["por_proveedor"]`.
+    Suma a la bolsa de cada proveedor las ventas del plan que aun no estan en
+    ninguna. Abre la bolsa si no habia. Una transaccion con cerrojo: dos
+    recogidas a la vez no pueden meter la misma linea de venta.
 
     `plan` es la salida de compras_pedidos.plan_desde_pedidos(con_ficheros=
-    False). Todo va en una sola transaccion con cerrojo: o se guardan todos
-    los pedidos del plan o ninguno, y dos ejecuciones a la vez no pueden
-    pedir la misma linea de venta.
+    False). Con dry_run se hace todo y se deshace: lo que devuelve es lo que
+    pasaria, linea a linea.
     """
     ensure_schema()
     grupos = [g for g in plan.get("por_proveedor") or [] if g.get("lineas")]
     salida = {"status": "ok", "dry_run": dry_run, "enviado": False,
-              "desde": plan.get("desde"), "pedidos": [], "avisos": []}
+              "desde": plan.get("desde"), "bolsas": [], "avisos": []}
     if not grupos:
-        salida["avisos"].append("Nada que pedir: no hay ventas nuevas sin pedido.")
-        return salida
+        salida["avisos"].append("Nada nuevo que recoger: todas las ventas sin "
+                                "servir ya estan en alguna bolsa.")
+        return _totales(salida)
 
     provs = _proveedores([g["proveedor_email"] for g in grupos])
-    emisor = {"codigo_sinli": os.environ.get("SINLI_CODIGO", "L0005116"),
-              "email": os.environ.get("SINLI_EMAIL", "kalamo.web@gmail.com"),
-              "nombre": os.environ.get("SINLI_NOMBRE", "KALAMO BOOKS")}
+    pendientes_def = {e: ("S" if e.lower() in PENDIENTES_SI else "N")
+                      for e in (g["proveedor_email"] for g in grupos)}
     hoy = date.today()
 
     conn = db.get_connection()
     cur = conn.cursor()
     try:
-        # Un solo registrador a la vez. Se suelta solo al cerrar la transaccion.
-        cur.execute("SELECT pg_advisory_xact_lock(7151116)")
-        vivas = set()
-        marcas = ", ".join("?" for _ in VIVOS)
-        db.execute_query(cur, f"""
-            SELECT DISTINCT o.linea_venta FROM compras_origen o
-            JOIN pedidos p ON p.id = o.pedido_id WHERE p.estado IN ({marcas})
-        """, VIVOS)
-        vivas = {r[0] for r in cur.fetchall()}
+        cur.execute(f"SELECT pg_advisory_xact_lock({CERROJO})")
+        vivas = _vivas(cur)
+        ahora = datetime.now()
 
         for g in grupos:
             email = g["proveedor_email"]
@@ -294,131 +294,95 @@ def registrar(plan: dict, dry_run: bool = True) -> dict:
             for l in g["lineas"]:
                 origen = [o for o in (l.get("origen") or [])
                           if o.get("linea_venta") not in vivas]
-                if not origen:
-                    continue
-                lineas.append({**l, "origen": origen,
-                               "unidades": sum(o["unidades"] for o in origen)})
+                if origen:
+                    lineas.append({**l, "origen": origen,
+                                   "unidades": sum(o["unidades"] for o in origen)})
             if not lineas:
                 continue
             if not prov.get("id"):
-                # proveedor_id es NOT NULL y apuntar a otro seria mentir.
                 salida["avisos"].append(
                     f"{email}: no esta en la tabla proveedores; sus "
-                    f"{len(lineas)} lineas no se guardan como pedido.")
+                    f"{len(lineas)} lineas no entran en ninguna bolsa.")
                 continue
 
-            codigo = _codigo(cur, hoy)
-            if dry_run:
-                # nextval no se deshace con el rollback: en simulacro se mira
-                # cual tocaria sin gastar el numero.
-                cur.execute("SELECT last_value, is_called FROM sinli_transmision_seq")
-                ultimo, usado = cur.fetchone()
-                simuladas = sum(1 for _ in salida["pedidos"])
-                transmision = (ultimo + 1 if usado else ultimo) + simuladas
+            abierta = _bolsa_abierta(cur, email)
+            nueva = abierta is None
+            if nueva:
+                codigo = _codigo(cur, hoy)
+                db.execute_query(cur, """
+                    INSERT INTO pedidos (codigo_pedido, proveedor_id, tipo_pedido,
+                        moneda, estado, fecha_pedido, creado_en, actualizado_en)
+                    VALUES (?, ?, 'N', 'E', 'borrador', ?, ?, ?) RETURNING id
+                """, (codigo, prov["id"], hoy, ahora, ahora))
+                pedido_id = cur.fetchone()[0]
+                db.execute_query(cur, """
+                    INSERT INTO compras_pedido_extra
+                        (pedido_id, proveedor_email, desde, codigo_sinli)
+                    VALUES (?, ?, ?, ?)
+                """, (pedido_id, email, plan.get("desde"), prov.get("codigo_sinli")))
             else:
-                cur.execute("SELECT nextval('sinli_transmision_seq')")
-                transmision = cur.fetchone()[0]
-            pendientes = "S" if email.lower() in PENDIENTES_SI else "N"
+                pedido_id, codigo = abierta
+                db.execute_query(cur, "UPDATE pedidos SET actualizado_en = ? WHERE id = ?",
+                                 (ahora, pedido_id))
 
-            fichero, error = None, None
-            if prov.get("codigo_sinli"):
-                try:
-                    f = pedidos_sinli.construir(
-                        {"codigo": codigo, "tipo": "N", "fecha": hoy},
-                        [{"isbn": l["isbn"], "titulo": l.get("titulo") or "",
-                          "cantidad": l["unidades"], "origen": "C",
-                          "quiere_pendientes": pendientes}
-                         for l in lineas],
-                        emisor,
-                        {"codigo_sinli": prov["codigo_sinli"],
-                         "email": prov.get("email") or email,
-                         "nombre": prov.get("nombre") or g.get("nombre") or ""},
-                        transmision)
-                    fichero = f
-                except Exception as e:
-                    error = f"{type(e).__name__}: {e}"[:300]
-            else:
-                error = ("sin codigo_sinli en proveedores: el pedido queda "
-                         "guardado pero no hay fichero SINLI que mandarle")
-
-            pid = _siguiente_id(cur, "pedidos")
-            cols = ["codigo_pedido", "proveedor_id", "tipo_pedido", "moneda",
-                    "estado", "fecha_pedido", "notas", "archivo_sinli",
-                    "creado_en", "actualizado_en"]
-            vals = [codigo, prov.get("id"), "N", "E", "borrador", hoy,
-                    error, fichero["contenido"] if fichero else None,
-                    datetime.now(), datetime.now()]
-            if pid is not None:
-                cols.insert(0, "id")
-                vals.insert(0, pid)
-            db.execute_query(cur, f"""
-                INSERT INTO pedidos ({", ".join(cols)})
-                VALUES ({", ".join("?" for _ in cols)}) RETURNING id
-            """, tuple(vals))
-            pedido_id = cur.fetchone()[0]
-
+            # Lineas que ya estan en la bolsa, por ISBN: se suman ahi.
             db.execute_query(cur, """
-                INSERT INTO compras_pedido_extra
-                    (pedido_id, proveedor_email, transmision, fichero, asunto,
-                     desde, plan)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (pedido_id, email, transmision,
-                  fichero.get("nombre_fichero") if fichero else None,
-                  fichero.get("asunto") if fichero else None,
-                  plan.get("desde"),
-                  json.dumps({k: g.get(k) for k in (
-                      "nombre", "almacen", "minimo_neto", "llega_al_minimo",
-                      "falta_para_minimo", "coste_neto_conocido",
-                      "importe_pvp")}, default=str)))
+                SELECT isbn, id FROM lineas_pedido WHERE pedido_id = ?
+            """, (pedido_id,))
+            existentes = {r[0]: r[1] for r in cur.fetchall()}
 
-            unidades = 0
+            detalle, unidades = [], 0
             for l in lineas:
-                lid = _siguiente_id(cur, "lineas_pedido")
-                cols = ["pedido_id", "isbn", "ean", "titulo", "cantidad",
-                        "precio_con_iva", "quiere_pendientes",
-                        "origen_pedido", "creado_en"]
-                vals = [pedido_id, l["isbn"], l["isbn"],
-                        (l.get("titulo") or "")[:500], l["unidades"],
-                        _centimos(l.get("precio_con_iva")) or 0, pendientes, "C",
-                        datetime.now()]
-                if lid is not None:
-                    cols.insert(0, "id")
-                    vals.insert(0, lid)
-                db.execute_query(cur, f"""
-                    INSERT INTO lineas_pedido ({", ".join(cols)})
-                    VALUES ({", ".join("?" for _ in cols)}) RETURNING id
-                """, tuple(vals))
-                linea_id = cur.fetchone()[0]
+                if l["isbn"] in existentes:
+                    linea_id = existentes[l["isbn"]]
+                    db.execute_query(cur, """
+                        UPDATE lineas_pedido SET cantidad = cantidad + ?
+                        WHERE id = ?
+                    """, (l["unidades"], linea_id))
+                else:
+                    db.execute_query(cur, """
+                        INSERT INTO lineas_pedido (pedido_id, isbn, ean, titulo,
+                            cantidad, precio_con_iva, quiere_pendientes,
+                            origen_pedido, creado_en)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 'C', ?) RETURNING id
+                    """, (pedido_id, l["isbn"], l["isbn"],
+                          (l.get("titulo") or "")[:500], l["unidades"],
+                          _centimos(l.get("precio_con_iva")) or 0,
+                          pendientes_def[email], ahora))
+                    linea_id = cur.fetchone()[0]
+                    existentes[l["isbn"]] = linea_id
                 for o in l["origen"]:
                     db.execute_query(cur, """
                         INSERT INTO compras_origen
                             (pedido_id, linea_pedido_id, isbn, linea_venta,
-                             venta, canal, unidades)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                             venta, canal, unidades, fecha_venta)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """, (pedido_id, linea_id, l["isbn"], o["linea_venta"],
-                          o.get("pedido"), o.get("canal"), o["unidades"]))
+                          o.get("pedido"), o.get("canal"), o["unidades"],
+                          o.get("fecha")))
                     vivas.add(o["linea_venta"])
                 unidades += l["unidades"]
+                detalle.append({
+                    "isbn": l["isbn"], "titulo": l.get("titulo") or "",
+                    "unidades": l["unidades"],
+                    "precio_con_iva": l.get("precio_con_iva"),
+                    "cantidad_confirmada": l.get("cantidad_confirmada"),
+                    "ventas": [{"venta": o.get("pedido"), "canal": o.get("canal"),
+                                "unidades": o["unidades"]} for o in l["origen"]],
+                })
 
-            salida["pedidos"].append({
-                "id": pedido_id, "codigo_pedido": codigo,
+            salida["bolsas"].append({
+                "id": pedido_id, "codigo_pedido": codigo, "nueva": nueva,
                 "proveedor_email": email,
                 "proveedor": prov.get("nombre") or g.get("nombre"),
-                "transmision": transmision,
                 "codigo_sinli": prov.get("codigo_sinli"),
-                "codigo_de": prov.get("codigo_de"),
-                "fichero": fichero.get("nombre_fichero") if fichero else None,
-                "lineas": len(lineas), "unidades": unidades,
-                "llega_al_minimo": g.get("llega_al_minimo"),
-                "falta_para_minimo": g.get("falta_para_minimo"),
-                "error": error,
+                "lineas_nuevas": len(detalle), "unidades_nuevas": unidades,
+                "minimo_neto": g.get("minimo_neto"),
+                "lineas": detalle,
             })
 
         if dry_run:
             conn.rollback()
-            salida["avisos"].append(
-                "Simulacro: se ha hecho todo dentro de una transaccion y se ha "
-                "deshecho. Codigos y transmisiones son los que saldrian.")
         else:
             conn.commit()
     except Exception:
@@ -426,53 +390,190 @@ def registrar(plan: dict, dry_run: bool = True) -> dict:
         raise
     finally:
         conn.close()
+    return _totales(salida)
 
-    salida["pedidos_creados"] = len(salida["pedidos"])
-    salida["lineas"] = sum(p["lineas"] for p in salida["pedidos"])
-    salida["unidades"] = sum(p["unidades"] for p in salida["pedidos"])
+
+def _totales(salida: dict) -> dict:
+    b = salida.get("bolsas") or []
+    salida["bolsas_tocadas"] = len(b)
+    salida["bolsas_nuevas"] = sum(1 for x in b if x.get("nueva"))
+    salida["lineas"] = sum(x["lineas_nuevas"] for x in b)
+    salida["unidades"] = sum(x["unidades_nuevas"] for x in b)
     return salida
+
+
+def _armar_fichero(cur, pedido_id: int, transmision: int) -> dict:
+    """Arma el PEDIDO v07 de lo que hay en la base. No guarda nada."""
+    db.execute_query(cur, """
+        SELECT p.codigo_pedido, p.fecha_pedido, x.proveedor_email, pr.nombre,
+               COALESCE(NULLIF(pr.codigo_sinli, ''), x.codigo_sinli)
+        FROM pedidos p
+        JOIN compras_pedido_extra x ON x.pedido_id = p.id
+        LEFT JOIN proveedores pr ON pr.id = p.proveedor_id
+        WHERE p.id = ?
+    """, (pedido_id,))
+    r = cur.fetchone()
+    if not r:
+        raise LookupError("no existe ese pedido")
+    codigo, fecha, email, nombre, codigo_sinli = r
+    if not codigo_sinli:
+        codigo_sinli = (codigos_sinli([email]).get(email) or {}).get("codigo_sinli")
+    db.execute_query(cur, """
+        SELECT isbn, ean, titulo, cantidad, precio_con_iva, quiere_pendientes,
+               origen_pedido
+        FROM lineas_pedido WHERE pedido_id = ? ORDER BY id
+    """, (pedido_id,))
+    lineas = [{"isbn": i, "ean": e, "titulo": t or "", "cantidad": c,
+               "quiere_pendientes": qp, "origen": o or "C"}
+              for i, e, t, c, pc, qp, o in cur.fetchall()]
+    f = pedidos_sinli.construir(
+        {"codigo": codigo, "tipo": "N", "fecha": fecha or date.today()},
+        lineas, _emisor(),
+        {"codigo_sinli": codigo_sinli or "", "email": email, "nombre": nombre or ""},
+        transmision)
+    f["codigo_sinli"] = codigo_sinli
+    return f
+
+
+def generar(pedido_id: int) -> dict:
+    """
+    Cierra la bolsa: numero de transmision, fichero PEDIDO v07, estado
+    `generado`. A partir de aqui no cambia; lo nuevo abre otra bolsa.
+    NO ENVIA NADA.
+    """
+    ensure_schema()
+    conn = db.get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(f"SELECT pg_advisory_xact_lock({CERROJO})")
+        db.execute_query(cur, "SELECT estado FROM pedidos WHERE id = ?", (pedido_id,))
+        r = cur.fetchone()
+        if not r:
+            return {"status": "error", "message": "no existe ese pedido"}
+        if r[0] != "borrador":
+            return {"status": "error",
+                    "message": f"esta '{r[0]}': solo se genera una bolsa abierta"}
+        cur.execute("SELECT nextval('sinli_transmision_seq')")
+        transmision = cur.fetchone()[0]
+        try:
+            f = _armar_fichero(cur, pedido_id, transmision)
+        except pedidos_sinli.PedidoInvalido as e:
+            conn.rollback()
+            return {"status": "error", "message": f"el fichero no se puede armar: {e}"}
+        ahora = datetime.now()
+        db.execute_query(cur, """
+            UPDATE pedidos SET estado = 'generado', archivo_sinli = ?,
+                   fecha_pedido = ?, actualizado_en = ?
+            WHERE id = ?
+        """, (f["contenido"], date.today(), ahora, pedido_id))
+        db.execute_query(cur, """
+            UPDATE compras_pedido_extra SET transmision = ?, fichero = ?,
+                   asunto = ?, codigo_sinli = ?, generado_en = ?
+            WHERE pedido_id = ?
+        """, (transmision, f["nombre_fichero"], f["asunto"],
+              f.get("codigo_sinli"), ahora, pedido_id))
+        conn.commit()
+        return {"status": "ok", "id": pedido_id, "estado": "generado",
+                "transmision": transmision, "fichero": f["nombre_fichero"],
+                "asunto": f["asunto"], "lineas": f["lineas_detalle"],
+                "unidades": f["unidades"], "enviado": False}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def fichero(pedido_id: int) -> dict | None:
+    """
+    El fichero del pedido. Si esta generado, el guardado tal cual. Si es una
+    bolsa abierta, una vista previa armada ahora y sin numero de transmision
+    (va a 0000000: el numero se asigna al generar).
+    """
+    conn = db.get_connection()
+    cur = conn.cursor()
+    try:
+        db.execute_query(cur, """
+            SELECT p.codigo_pedido, p.estado, p.archivo_sinli, x.fichero, x.asunto
+            FROM pedidos p LEFT JOIN compras_pedido_extra x ON x.pedido_id = p.id
+            WHERE p.id = ?
+        """, (pedido_id,))
+        r = cur.fetchone()
+        if not r:
+            return None
+        codigo, estado, contenido, nombre, asunto = r
+        if estado == "borrador":
+            try:
+                f = _armar_fichero(cur, pedido_id, 0)
+            except pedidos_sinli.PedidoInvalido as e:
+                return {"codigo_pedido": codigo, "estado": estado,
+                        "vista_previa": True, "error": str(e)}
+            return {"codigo_pedido": codigo, "estado": estado,
+                    "vista_previa": True, "contenido": f["contenido"],
+                    "fichero": None, "asunto": f["asunto"],
+                    "codificacion": pedidos_sinli.CODIFICACION}
+        return {"codigo_pedido": codigo, "estado": estado, "vista_previa": False,
+                "contenido": contenido, "fichero": nombre, "asunto": asunto,
+                "codificacion": pedidos_sinli.CODIFICACION}
+    finally:
+        conn.close()
 
 
 def listar(estado: str | None = None, proveedor: str | None = None,
            limit: int = 100, con_lineas: bool = True) -> dict:
-    """Los pedidos guardados. Con estado=borrador es la bolsa."""
+    """Los pedidos guardados. Con estado=borrador son las bolsas abiertas."""
     ensure_schema()
     conn = db.get_connection()
     cur = conn.cursor()
     try:
         filtros, params = [], []
         if estado:
-            filtros.append("p.estado = ?")
-            params.append(estado)
+            estados = [e.strip() for e in estado.split(",") if e.strip()]
+            filtros.append(f"p.estado IN ({', '.join('?' for _ in estados)})")
+            params.extend(estados)
         if proveedor:
             filtros.append("x.proveedor_email = ?")
             params.append(proveedor)
         donde = ("WHERE " + " AND ".join(filtros)) if filtros else ""
         db.execute_query(cur, f"""
             SELECT p.id, p.codigo_pedido, p.estado, p.fecha_pedido, p.notas,
-                   p.enviado_en, p.creado_en, x.proveedor_email,
-                   x.transmision, x.fichero, pr.nombre, x.plan
+                   p.enviado_en, p.creado_en, p.actualizado_en,
+                   x.proveedor_email, x.transmision, x.fichero, pr.nombre,
+                   COALESCE(NULLIF(pr.codigo_sinli, ''), x.codigo_sinli),
+                   x.generado_en,
+                   (SELECT COUNT(*) FROM lineas_pedido l WHERE l.pedido_id = p.id),
+                   (SELECT COALESCE(SUM(l.cantidad), 0) FROM lineas_pedido l
+                     WHERE l.pedido_id = p.id),
+                   (SELECT COALESCE(SUM(l.cantidad * l.precio_con_iva), 0)
+                      FROM lineas_pedido l WHERE l.pedido_id = p.id),
+                   (SELECT MIN(o.fecha_venta) FROM compras_origen o
+                     WHERE o.pedido_id = p.id)
             FROM pedidos p
             LEFT JOIN compras_pedido_extra x ON x.pedido_id = p.id
             LEFT JOIN proveedores pr ON pr.id = p.proveedor_id
             {donde}
-            ORDER BY p.id DESC LIMIT ?
+            ORDER BY CASE p.estado WHEN 'borrador' THEN 0 ELSE 1 END,
+                     (SELECT COALESCE(SUM(l.cantidad), 0) FROM lineas_pedido l
+                       WHERE l.pedido_id = p.id) DESC,
+                     p.id DESC
+            LIMIT ?
         """, tuple(params) + (limit,))
         pedidos = []
         for r in cur.fetchall():
-            plan = r[11] if isinstance(r[11], dict) else (
-                json.loads(r[11]) if r[11] else {})
             pedidos.append({
                 "id": r[0], "codigo_pedido": r[1], "estado": r[2],
                 "fecha_pedido": str(r[3]) if r[3] else None,
                 "notas": r[4],
                 "enviado_en": str(r[5]) if r[5] else None,
                 "creado_en": str(r[6]) if r[6] else None,
-                "proveedor_email": r[7], "transmision": r[8],
-                "fichero": r[9], "proveedor": r[10] or plan.get("nombre"),
-                "minimo_neto": plan.get("minimo_neto"),
-                "llega_al_minimo": plan.get("llega_al_minimo"),
-                "falta_para_minimo": plan.get("falta_para_minimo"),
+                "actualizado_en": str(r[7]) if r[7] else None,
+                "proveedor_email": r[8], "transmision": r[9],
+                "fichero": r[10], "proveedor": r[11] or r[8],
+                "codigo_sinli": r[12],
+                "generado_en": str(r[13]) if r[13] else None,
+                "num_lineas": int(r[14] or 0), "unidades": int(r[15] or 0),
+                "importe_pvp": round(int(r[16] or 0) / 100, 2),
+                "venta_mas_antigua": str(r[17]) if r[17] else None,
             })
         if con_lineas and pedidos:
             ids = [p["id"] for p in pedidos]
@@ -488,63 +589,72 @@ def listar(estado: str | None = None, proveedor: str | None = None,
                 lineas.setdefault(r[0], []).append({
                     "id": r[1], "isbn": r[2], "titulo": r[3],
                     "cantidad": r[4],
-                    "precio_con_iva": r[5] / 100 if r[5] is not None else None,
+                    "precio_con_iva": r[5] / 100 if r[5] else None,
                     "quiere_pendientes": r[6], "ventas": []})
             db.execute_query(cur, f"""
-                SELECT linea_pedido_id, venta, canal, unidades, linea_venta
-                FROM compras_origen WHERE pedido_id IN ({marcas})
+                SELECT linea_pedido_id, venta, canal, unidades, fecha_venta
+                FROM compras_origen WHERE pedido_id IN ({marcas}) ORDER BY id
             """, tuple(ids))
             porlinea = {}
             for r in cur.fetchall():
                 porlinea.setdefault(r[0], []).append({
                     "venta": r[1], "canal": r[2], "unidades": r[3],
-                    "linea_venta": r[4]})
+                    "fecha": str(r[4]) if r[4] else None})
             for p in pedidos:
                 p["lineas"] = lineas.get(p["id"], [])
                 for l in p["lineas"]:
                     l["ventas"] = porlinea.get(l["id"], [])
-                p["unidades"] = sum(l["cantidad"] or 0 for l in p["lineas"])
         return {"status": "ok", "pedidos": pedidos, "total": len(pedidos)}
     finally:
         conn.close()
 
 
-def fichero(pedido_id: int) -> dict | None:
-    """El fichero SINLI guardado de un pedido, tal cual se mandaria."""
+def quitar_linea(pedido_id: int, linea_id: int) -> dict:
+    """
+    Saca un libro de una bolsa abierta. Sus ventas quedan libres y volverian
+    a entrar en la proxima recogida, asi que esto es para corregir, no para
+    descartar: lo que no se quiera comprar se resuelve en Odoo.
+    """
     conn = db.get_connection()
     cur = conn.cursor()
     try:
-        db.execute_query(cur, """
-            SELECT p.codigo_pedido, p.archivo_sinli, x.fichero, x.asunto
-            FROM pedidos p LEFT JOIN compras_pedido_extra x ON x.pedido_id = p.id
-            WHERE p.id = ?
-        """, (pedido_id,))
+        cur.execute(f"SELECT pg_advisory_xact_lock({CERROJO})")
+        db.execute_query(cur, "SELECT estado FROM pedidos WHERE id = ?", (pedido_id,))
         r = cur.fetchone()
-        if not r:
-            return None
-        return {"codigo_pedido": r[0], "contenido": r[1], "fichero": r[2],
-                "asunto": r[3]}
+        if not r or r[0] != "borrador":
+            return {"status": "error", "message": "solo se tocan bolsas abiertas"}
+        db.execute_query(cur, "DELETE FROM compras_origen WHERE linea_pedido_id = ? AND pedido_id = ?",
+                         (linea_id, pedido_id))
+        db.execute_query(cur, "DELETE FROM lineas_pedido WHERE id = ? AND pedido_id = ?",
+                         (linea_id, pedido_id))
+        borradas = cur.rowcount
+        db.execute_query(cur, "UPDATE pedidos SET actualizado_en = NOW() WHERE id = ?",
+                         (pedido_id,))
+        conn.commit()
+        return {"status": "ok" if borradas else "error",
+                **({} if borradas else {"message": "esa linea no es de ese pedido"})}
     finally:
         conn.close()
 
 
 def anular(pedido_id: int, motivo: str = "") -> dict:
     """
-    Anula un pedido que aun no ha salido. Sus lineas de venta quedan libres
-    y vuelven a entrar en el siguiente plan.
+    Anula una bolsa o un pedido generado que aun no ha salido. Sus lineas de
+    venta quedan libres y vuelven a entrar en la proxima recogida.
     """
     conn = db.get_connection()
     cur = conn.cursor()
     try:
+        cur.execute(f"SELECT pg_advisory_xact_lock({CERROJO})")
         db.execute_query(cur, "SELECT estado FROM pedidos WHERE id = ?",
                          (pedido_id,))
         r = cur.fetchone()
         if not r:
             return {"status": "error", "message": "no existe ese pedido"}
-        if r[0] != "borrador":
+        if r[0] not in ("borrador", "generado"):
             return {"status": "error", "message":
-                    f"esta '{r[0]}': solo se anula aqui un borrador. Uno "
-                    "enviado se anula con el proveedor (documento 3A)."}
+                    f"esta '{r[0]}': ya ha salido, se anula con el proveedor "
+                    "(documento 3A)."}
         nota = f"anulado {datetime.now():%Y-%m-%d %H:%M}" + (
             f": {motivo}" if motivo else "")
         db.execute_query(cur, """

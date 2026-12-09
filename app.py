@@ -3736,34 +3736,33 @@ async def compras_codigos_sinli():
             "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
 
 
-@app.post("/api/v1/compras/registrar", tags=["Compras"])
-async def compras_registrar(
+def _recoger(dry_run: bool, desde: str | None, exigir_fresco: bool) -> dict:
+    import compras_pedidos, compras_registro
+    plan = compras_pedidos.plan_desde_pedidos(
+        None, exigir_fresco, desde, con_ficheros=False)
+    r = compras_registro.recoger(plan, dry_run=dry_run)
+    r["plan"] = {k: plan.get(k) for k in (
+        "fuente", "pedidos_sin_servir", "titulos_a_comprar",
+        "unidades_a_comprar", "lineas_ya_pedidas")}
+    r["sin_salida"] = plan.get("sin_salida") or []
+    r["apartados_sin_isbn"] = plan.get("apartados_sin_isbn") or []
+    r["avisos"] = (plan.get("avisos") or []) + r["avisos"]
+    return r
+
+
+@app.post("/api/v1/compras/recoger", tags=["Compras"])
+async def compras_recoger(
     dry_run: bool = Query(True, description="Simulacro: lo hace todo y lo deshace"),
     desde: str | None = Query(None, description="AAAA-MM-DD; por defecto COMPRAS_DESDE u hoy"),
     exigir_fresco: bool = Query(False),
 ):
     """
-    Ventas nuevas sin pedido -> plan -> un pedido en `borrador` por
-    proveedor, con su fichero SINLI, guardado en `pedidos`/`lineas_pedido`.
-
-    Idempotente: una linea de venta que ya tiene pedido vivo no se vuelve a
-    pedir. NO ENVIA NADA a ningun proveedor.
+    Ventas confirmadas en Odoo que aun no estan en ninguna bolsa -> a quien
+    se le compra cada libro -> se suman a la bolsa abierta de ese proveedor
+    (se abre si no hay). Idempotente. NO ENVIA NADA.
     """
-    import compras_pedidos, compras_registro
-
-    def _hacer():
-        plan = compras_pedidos.plan_desde_pedidos(
-            None, exigir_fresco, desde, con_ficheros=False)
-        r = compras_registro.registrar(plan, dry_run=dry_run)
-        r["plan"] = {k: plan.get(k) for k in (
-            "fuente", "pedidos_sin_servir", "titulos_a_comprar",
-            "unidades_a_comprar", "lineas_ya_pedidas")}
-        r["sin_salida"] = plan.get("sin_salida") or []
-        r["apartados_sin_isbn"] = plan.get("apartados_sin_isbn") or []
-        r["avisos"] = (plan.get("avisos") or []) + r["avisos"]
-        return r
     try:
-        r = await asyncio.to_thread(_hacer)
+        r = await asyncio.to_thread(_recoger, dry_run, desde, exigir_fresco)
     except ValueError as e:
         return JSONResponse(status_code=400, content={
             "status": "error", "message": str(e)[:300]})
@@ -3773,14 +3772,19 @@ async def compras_registrar(
     return JSONResponse(content=jsonable_encoder(r))
 
 
+# Nombre anterior, del 09/12/2026. Mismo comportamiento.
+app.add_api_route("/api/v1/compras/registrar", compras_recoger,
+                  methods=["POST"], tags=["Compras"])
+
+
 @app.get("/api/v1/compras/pedidos", tags=["Compras"])
 async def compras_pedidos_listar(
-    estado: str | None = Query(None, description="borrador = la bolsa"),
+    estado: str | None = Query(None, description="borrador = bolsas abiertas; admite varios separados por coma"),
     proveedor: str | None = Query(None, description="proveedor_email"),
     limit: int = Query(100, ge=1, le=1000),
     con_lineas: bool = Query(True),
 ):
-    """Los pedidos a proveedor guardados, con sus lineas y de que ventas salen."""
+    """Bolsas y pedidos a proveedor, con sus lineas y de que ventas salen."""
     import compras_registro
     try:
         r = await asyncio.to_thread(
@@ -3788,18 +3792,45 @@ async def compras_pedidos_listar(
     except Exception as e:
         return JSONResponse(status_code=500, content={
             "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
-    return JSONResponse(content=r)
+    return JSONResponse(content=jsonable_encoder(r))
+
+
+@app.post("/api/v1/compras/pedidos/{pedido_id}/generar", tags=["Compras"])
+async def compras_pedido_generar(pedido_id: int):
+    """
+    Cierra la bolsa: le da numero de transmision SINLI, arma el PEDIDO v07 y
+    la deja en `generado`, lista para mandar. NO LA MANDA.
+    """
+    import compras_registro
+    try:
+        r = await asyncio.to_thread(compras_registro.generar, pedido_id)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
+    return JSONResponse(status_code=400 if r.get("status") == "error" else 200,
+                        content=jsonable_encoder(r))
 
 
 @app.get("/api/v1/compras/pedidos/{pedido_id}/fichero", tags=["Compras"])
-async def compras_pedido_fichero(pedido_id: int):
-    """El fichero PEDIDO v07 guardado, tal cual se mandaria."""
+async def compras_pedido_fichero(pedido_id: int,
+                                 descargar: bool = Query(False, description="el .TXT en cp850")):
+    """El fichero PEDIDO v07: el guardado si esta generado, vista previa si es bolsa."""
     import compras_registro
+    from fastapi.responses import Response
     r = await asyncio.to_thread(compras_registro.fichero, pedido_id)
     if not r:
         return JSONResponse(status_code=404, content={
             "status": "error", "message": "no existe ese pedido"})
-    return JSONResponse(content=r)
+    if descargar:
+        if not r.get("contenido"):
+            return JSONResponse(status_code=400, content={
+                "status": "error", "message": r.get("error") or "sin fichero"})
+        nombre = r.get("fichero") or f"{r['codigo_pedido']}-borrador.TXT"
+        return Response(
+            content=r["contenido"].encode(r.get("codificacion") or "cp850", "replace"),
+            media_type="text/plain; charset=cp850",
+            headers={"Content-Disposition": f'attachment; filename="{nombre}"'})
+    return JSONResponse(content=jsonable_encoder(r))
 
 
 @app.get("/api/v1/compras/pedidos/{pedido_id}/conciliacion", tags=["Compras"])
@@ -3812,12 +3843,21 @@ async def compras_pedido_conciliacion(pedido_id: int):
         return JSONResponse(status_code=500, content={
             "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
     return JSONResponse(status_code=404 if r.get("status") == "error" else 200,
+                        content=jsonable_encoder(r))
+
+
+@app.post("/api/v1/compras/pedidos/{pedido_id}/lineas/{linea_id}/quitar", tags=["Compras"])
+async def compras_pedido_quitar_linea(pedido_id: int, linea_id: int):
+    """Saca un libro de una bolsa abierta; sus ventas vuelven a quedar libres."""
+    import compras_registro
+    r = await asyncio.to_thread(compras_registro.quitar_linea, pedido_id, linea_id)
+    return JSONResponse(status_code=400 if r.get("status") == "error" else 200,
                         content=r)
 
 
 @app.post("/api/v1/compras/pedidos/{pedido_id}/anular", tags=["Compras"])
 async def compras_pedido_anular(pedido_id: int, payload: dict = Body(default={})):
-    """Anula un borrador; sus ventas vuelven a entrar en el siguiente plan."""
+    """Anula una bolsa o un pedido generado sin enviar; sus ventas quedan libres."""
     import compras_registro
     r = await asyncio.to_thread(
         compras_registro.anular, pedido_id, (payload or {}).get("motivo", ""))

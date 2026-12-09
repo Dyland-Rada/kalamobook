@@ -164,6 +164,7 @@ def agrupar(pedidos: list[dict], excluir: set | None = None) -> dict:
                 ya_pedidas += 1
                 continue
             marca = {"pedido": p["pedido"], "canal": p.get("canal"),
+                     "fecha": p.get("creado_en"),
                      "dias": p["dias"], "unidades": l["unidades"],
                      "titulo": l["titulo"],
                      "linea_venta": l.get("linea_venta")}
