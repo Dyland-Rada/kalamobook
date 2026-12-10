@@ -247,6 +247,10 @@ async def _load_warehouse_locations(odoo: OdooClient) -> dict[str, int]:
 
 
 # ─── Errores ──────────────────────────────────────────────────────────
+# Proveedores sin almacen ya apuntados en esta ejecucion (uno por proveedor).
+_SIN_ALMACEN: set = set()
+
+
 def _record_error(isbn: str, proveedor: str, mensaje: str, payload: dict):
     conn = db.get_connection()
     cur = conn.cursor()
@@ -257,7 +261,7 @@ def _record_error(isbn: str, proveedor: str, mensaje: str, payload: dict):
                     (entidad, isbn, proveedor_email, payload,
                      mensaje_error, intentos, resuelto, creado_en, actualizado_en)
                 VALUES (?, ?, ?, ?::jsonb, ?, 1, false, NOW(), NOW())
-            """, (ENTIDAD, isbn, proveedor, json.dumps(payload), mensaje[:1000]))
+            """, (ENTIDAD, isbn, proveedor, json.dumps(payload, default=str), mensaje[:1000]))
         else:
             db.execute_query(cur, """
                 INSERT INTO sync_errores
@@ -265,7 +269,7 @@ def _record_error(isbn: str, proveedor: str, mensaje: str, payload: dict):
                      mensaje_error, intentos, resuelto, creado_en, actualizado_en)
                 VALUES (?, ?, ?, ?, ?, 1, false,
                         CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-            """, (ENTIDAD, isbn, proveedor, json.dumps(payload), mensaje[:1000]))
+            """, (ENTIDAD, isbn, proveedor, json.dumps(payload, default=str), mensaje[:1000]))
         conn.commit()
     except Exception as e:
         print(f"[SinliSync] record_error FAIL: {e}")
@@ -502,9 +506,14 @@ async def _run_one_batch(odoo: OdooClient,
 
         wh_code = prov_to_wh.get(book["proveedor_email"])
         if not wh_code:
-            _record_error(book["isbn"], book["proveedor_email"],
-                          "Proveedor sin mapping en proveedor_almacen_odoo",
-                          {"book": book})
+            # Un apunte por proveedor y ejecucion, no uno por libro: con un
+            # proveedor sin almacen eran decenas de miles de escrituras
+            # seguidas, cada una con su conexion, y la API dejaba de contestar.
+            if book["proveedor_email"] not in _SIN_ALMACEN:
+                _SIN_ALMACEN.add(book["proveedor_email"])
+                _record_error(book["isbn"], book["proveedor_email"],
+                              "Proveedor sin mapping en proveedor_almacen_odoo",
+                              {"book": book})
             job["err_no_warehouse"] += 1
             job["items_processed"] += 1
             continue
@@ -753,6 +762,7 @@ async def run_once(loop_until_empty: bool = False,
 
     sync_job = _new_job(mode, conc, solo_proveedor, max_books)
     job = sync_job
+    _SIN_ALMACEN.clear()
 
     try:
         job["stage"] = "loading_caches"
