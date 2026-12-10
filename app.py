@@ -3844,6 +3844,45 @@ async def compras_pedido_conciliacion(pedido_id: int):
             "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
     return JSONResponse(status_code=404 if r.get("status") == "error" else 200,
                         content=jsonable_encoder(r))
+@app.post("/api/v1/compras/pedidos/{pedido_id}/azeta/comprobar", tags=["Compras"])
+async def compras_azeta_comprobar(pedido_id: int):
+    """AZETA en modo pruebas: que reservaria, que dejaria pendiente y a que precio. No compra."""
+    import compras_registro
+    try:
+        r = await asyncio.to_thread(compras_registro.comprobar_azeta, pedido_id)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
+    return JSONResponse(status_code=400 if r.get("status") == "error" else 200,
+                        content=jsonable_encoder(r))
+
+
+@app.post("/api/v1/compras/pedidos/{pedido_id}/azeta/enviar", tags=["Compras"])
+async def compras_azeta_enviar(pedido_id: int):
+    """El pedido DE VERDAD a AZETA. Necesita AZETA_WS_REAL=1."""
+    import compras_registro
+    try:
+        r = await asyncio.to_thread(compras_registro.enviar_azeta, pedido_id)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
+    return JSONResponse(status_code=400 if r.get("status") == "error" else 200,
+                        content=jsonable_encoder(r))
+
+
+@app.get("/api/v1/compras/pedidos/{pedido_id}/seguimiento", tags=["Compras"])
+async def compras_pedido_seguimiento(pedido_id: int):
+    """Por linea: pedido, reservado o pendiente en el proveedor y llegado en albaran."""
+    import compras_registro
+    try:
+        r = await asyncio.to_thread(compras_registro.seguimiento, pedido_id)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
+    return JSONResponse(status_code=404 if r.get("status") == "error" else 200,
+                        content=jsonable_encoder(r))
+
+
 
 
 @app.post("/api/v1/compras/pedidos/{pedido_id}/lineas/{linea_id}/quitar", tags=["Compras"])

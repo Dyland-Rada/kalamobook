@@ -76,6 +76,11 @@ _DDL = (
     "CREATE INDEX IF NOT EXISTS compras_origen_venta ON compras_origen (linea_venta)",
     "CREATE INDEX IF NOT EXISTS compras_origen_pedido ON compras_origen (pedido_id)",
     "CREATE SEQUENCE IF NOT EXISTS sinli_transmision_seq START 1",
+    # AZETA no va por SINLI sino por su servicio web: lo que contesta se guarda.
+    "ALTER TABLE compras_pedido_extra ADD COLUMN IF NOT EXISTS azeta_pedido TEXT",
+    "ALTER TABLE compras_pedido_extra ADD COLUMN IF NOT EXISTS azeta_respuesta JSONB",
+    "ALTER TABLE compras_pedido_extra ADD COLUMN IF NOT EXISTS azeta_comprobado_en TIMESTAMP",
+    "ALTER TABLE compras_pedido_extra ADD COLUMN IF NOT EXISTS azeta_enviado_en TIMESTAMP",
 )
 
 _schema_ok = False
@@ -454,6 +459,9 @@ def generar(pedido_id: int) -> dict:
         if r[0] != "borrador":
             return {"status": "error",
                     "message": f"esta '{r[0]}': solo se genera una bolsa abierta"}
+        if _email_de(cur, pedido_id) == AZETA:
+            return {"status": "error", "message":
+                    "AZETA no se pide por SINLI: se comprueba y se envia por su servicio web"}
         cur.execute("SELECT nextval('sinli_transmision_seq')")
         transmision = cur.fetchone()[0]
         try:
@@ -550,7 +558,9 @@ def listar(estado: str | None = None, proveedor: str | None = None,
                    x.proveedor_email, x.transmision, x.fichero, pr.nombre,
                    COALESCE(NULLIF(pr.codigo_sinli, ''), x.codigo_sinli),
                    x.generado_en, COALESCE(l.n, 0), COALESCE(l.uds, 0),
-                   COALESCE(l.imp, 0), o.primera
+                   COALESCE(l.imp, 0), o.primera,
+                   x.azeta_pedido, x.azeta_comprobado_en, x.azeta_enviado_en,
+                   x.azeta_respuesta
             FROM pedidos p
             JOIN compras_pedido_extra x ON x.pedido_id = p.id
             LEFT JOIN proveedores pr ON pr.id = p.proveedor_id
@@ -577,6 +587,11 @@ def listar(estado: str | None = None, proveedor: str | None = None,
                 "num_lineas": int(r[14] or 0), "unidades": int(r[15] or 0),
                 "importe_pvp": round(int(r[16] or 0) / 100, 2),
                 "venta_mas_antigua": str(r[17]) if r[17] else None,
+                "via": "azeta" if r[8] == AZETA else "sinli",
+                "azeta_pedido": r[18] or None,
+                "azeta_comprobado_en": str(r[19]) if r[19] else None,
+                "azeta_enviado_en": str(r[20]) if r[20] else None,
+                "azeta_resumen": _resumen_azeta(r[21]) if r[21] else None,
             })
         if con_lineas and pedidos:
             ids = [p["id"] for p in pedidos]
@@ -654,7 +669,22 @@ def anular(pedido_id: int, motivo: str = "") -> dict:
         r = cur.fetchone()
         if not r:
             return {"status": "error", "message": "no existe ese pedido"}
-        if r[0] not in ("borrador", "generado"):
+        azeta_borrado = None
+        if r[0] == "enviado" and _email_de(cur, pedido_id) == AZETA:
+            db.execute_query(cur, "SELECT azeta_pedido FROM compras_pedido_extra "
+                                  "WHERE pedido_id = ?", (pedido_id,))
+            codigo_azeta = (cur.fetchone() or [None])[0]
+            if not codigo_azeta:
+                return {"status": "error", "message":
+                        "AZETA no devolvio codigo de pedido: hay que anularlo con ellos"}
+            import azeta_pedidos
+            azeta_borrado = azeta_pedidos.anular_pedido(codigo_azeta)
+            if not azeta_borrado.get("anulado"):
+                return {"status": "error", "message":
+                        "AZETA no lo ha anulado: " + (azeta_borrado.get("error_explicado")
+                        or azeta_borrado.get("descripcion_error") or "sin motivo"),
+                        "azeta": azeta_borrado}
+        elif r[0] not in ("borrador", "generado"):
             return {"status": "error", "message":
                     f"esta '{r[0]}': ya ha salido, se anula con el proveedor "
                     "(documento 3A)."}
@@ -666,7 +696,8 @@ def anular(pedido_id: int, motivo: str = "") -> dict:
             WHERE id = ?
         """, (nota, pedido_id))
         conn.commit()
-        return {"status": "ok", "id": pedido_id, "estado": "anulado"}
+        return {"status": "ok", "id": pedido_id, "estado": "anulado",
+                "azeta": azeta_borrado}
     finally:
         conn.close()
 
@@ -718,3 +749,228 @@ def conciliar(pedido_id: int) -> dict:
                 "pendientes": sum(1 for l in lineas if l["situacion"] != "servida")}
     finally:
         conn.close()
+
+
+
+# ─── AZETA: servicio web en vez de SINLI ─────────────────────────────────────
+#
+# AZETA es el unico proveedor al que no se le manda fichero: se le pide por su
+# servicio web (azeta_pedidos.pedido), al almacen de Burriana. El ciclo:
+#
+#   comprobar  modo pruebas. AZETA dice, linea a linea, cuanto reservaria,
+#              cuanto quedaria pendiente y a que precio. No registra nada.
+#   enviar     el pedido de verdad. Necesita AZETA_WS_REAL=1. El numero de
+#              transaccion es nuestro codigo de pedido y AZETA no admite dos
+#              pedidos con el mismo numero: no se puede pedir dos veces.
+#   anular     borrarPedido en AZETA, solo hasta que entra en preparacion.
+#
+# Por debajo de 150 EUR netos AZETA no lo sirve: lo acumula en su lado hasta
+# llegar. Forzar el envio cuesta 4,50 EUR y aqui no se hace.
+
+AZETA = "info@azetadistribuciones.es"
+MINIMO_AZETA = 150.0
+
+
+def _email_de(cur, pedido_id: int):
+    db.execute_query(cur, "SELECT proveedor_email FROM compras_pedido_extra "
+                          "WHERE pedido_id = ?", (pedido_id,))
+    r = cur.fetchone()
+    return r[0] if r else None
+
+
+def _lineas_azeta(cur, pedido_id: int) -> list[dict]:
+    db.execute_query(cur, """
+        SELECT id, COALESCE(NULLIF(ean, ''), isbn), cantidad, quiere_pendientes
+        FROM lineas_pedido WHERE pedido_id = ? ORDER BY id
+    """, (pedido_id,))
+    return [{"id": i, "ean": e, "cantidad": c,
+             "dejar_pendientes": "S" if (qp or "N").upper() == "S" else "N"}
+            for i, e, c, qp in cur.fetchall()]
+
+
+def _num(v) -> int:
+    try:
+        return int(str(v).strip() or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _resumen_azeta(resp) -> dict | None:
+    """Lo que importa de la respuesta de AZETA, en euros y unidades."""
+    if isinstance(resp, str):
+        try:
+            resp = json.loads(resp)
+        except ValueError:
+            return None
+    if not isinstance(resp, dict):
+        return None
+    reservadas = pendientes = errores = 0
+    neto = 0.0
+    for l in resp.get("lineas") or []:
+        r, p = _num(l.get("cantidad_reservada")), _num(l.get("cantidad_pendiente"))
+        reservadas += r
+        pendientes += p
+        if l.get("codigo_error"):
+            errores += 1
+        precio = _num(l.get("precio_siva")) / 100
+        dto = _num(l.get("descuento")) / 10000
+        neto += precio * (1 - dto) * (r + p)
+    neto = round(neto, 2)
+    return {"reservadas": reservadas, "pendientes": pendientes,
+            "lineas_con_error": errores, "neto_sin_iva": neto,
+            "llega_al_minimo": neto >= MINIMO_AZETA, "minimo": MINIMO_AZETA,
+            "era_prueba": bool(resp.get("era_prueba")),
+            "codigo_error": resp.get("codigo_error") or "",
+            "error": resp.get("error_explicado") or resp.get("descripcion_error") or ""}
+
+
+def _guardar_respuesta(cur, pedido_id: int, resp: dict, campo_fecha: str):
+    db.execute_query(cur, f"""
+        UPDATE compras_pedido_extra
+        SET azeta_respuesta = ?, {campo_fecha} = NOW()
+        WHERE pedido_id = ?
+    """, (json.dumps(resp, ensure_ascii=False, default=str), pedido_id))
+
+
+def _cargar_bolsa_azeta(cur, pedido_id: int):
+    db.execute_query(cur, """
+        SELECT p.estado, p.codigo_pedido, x.proveedor_email
+        FROM pedidos p JOIN compras_pedido_extra x ON x.pedido_id = p.id
+        WHERE p.id = ?
+    """, (pedido_id,))
+    r = cur.fetchone()
+    if not r:
+        return None, {"status": "error", "message": "no existe ese pedido"}
+    estado, codigo, email = r
+    if email != AZETA:
+        return None, {"status": "error", "message":
+                      "solo los pedidos de AZETA van por su servicio web"}
+    if estado != "borrador":
+        return None, {"status": "error", "message":
+                      f"esta '{estado}': solo se manda una bolsa abierta"}
+    lineas = _lineas_azeta(cur, pedido_id)
+    if not lineas:
+        return None, {"status": "error", "message": "la bolsa esta vacia"}
+    return (codigo, lineas), None
+
+
+def comprobar_azeta(pedido_id: int) -> dict:
+    """Modo pruebas: que reservaria AZETA, que quedaria pendiente y a que precio."""
+    import azeta_pedidos
+    ensure_schema()
+    conn = db.get_connection()
+    cur = conn.cursor()
+    try:
+        datos, error = _cargar_bolsa_azeta(cur, pedido_id)
+        if error:
+            return error
+        codigo, lineas = datos
+        resp = azeta_pedidos.pedido(lineas, numero_transaccion=codigo,
+                                    modo_pruebas=True)
+        _guardar_respuesta(cur, pedido_id, resp, "azeta_comprobado_en")
+        conn.commit()
+        return {"status": "ok", "id": pedido_id, "prueba": True,
+                "resumen": _resumen_azeta(resp), "respuesta": resp,
+                "envio_real_activado": azeta_pedidos.REAL_PERMITIDO}
+    except azeta_pedidos.AzetaError as e:
+        conn.rollback()
+        return {"status": "error", "message": f"AZETA: {e}"}
+    finally:
+        conn.close()
+
+
+def enviar_azeta(pedido_id: int) -> dict:
+    """
+    El pedido de verdad. Pasa a `enviado` solo si AZETA lo acepta. El numero
+    de transaccion es el codigo de la bolsa: si algo falla a medias y se
+    reintenta, AZETA rechaza el duplicado en vez de comprar dos veces.
+    """
+    import azeta_pedidos
+    if not azeta_pedidos.REAL_PERMITIDO:
+        return {"status": "error", "message":
+                "el envio real a AZETA esta desactivado (AZETA_WS_REAL)"}
+    ensure_schema()
+    conn = db.get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(f"SELECT pg_advisory_xact_lock({CERROJO})")
+        datos, error = _cargar_bolsa_azeta(cur, pedido_id)
+        if error:
+            return error
+        codigo, lineas = datos
+        try:
+            resp = azeta_pedidos.pedido(lineas, numero_transaccion=codigo,
+                                        modo_pruebas=False)
+        except azeta_pedidos.AzetaError as e:
+            conn.rollback()
+            return {"status": "error", "message": f"AZETA: {e}"}
+        _guardar_respuesta(cur, pedido_id, resp, "azeta_comprobado_en")
+        if resp.get("codigo_error"):
+            conn.commit()
+            return {"status": "error", "message": "AZETA no lo ha aceptado: " + (
+                resp.get("error_explicado") or resp.get("descripcion_error")
+                or resp["codigo_error"]), "respuesta": resp}
+        db.execute_query(cur, """
+            UPDATE pedidos SET estado = 'enviado', enviado_en = NOW(),
+                   fecha_pedido = ?, actualizado_en = NOW()
+            WHERE id = ?
+        """, (date.today(), pedido_id))
+        db.execute_query(cur, """
+            UPDATE compras_pedido_extra
+            SET azeta_pedido = ?, azeta_enviado_en = NOW()
+            WHERE pedido_id = ?
+        """, (resp.get("pedido_azeta") or None, pedido_id))
+        conn.commit()
+        return {"status": "ok", "id": pedido_id, "estado": "enviado",
+                "pedido_azeta": resp.get("pedido_azeta"),
+                "resumen": _resumen_azeta(resp), "respuesta": resp}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def seguimiento(pedido_id: int) -> dict:
+    """
+    Por linea: lo pedido, lo que AZETA reservo o dejo pendiente (si es AZETA)
+    y lo que ha llegado en albaranes. Sirve para cualquier proveedor.
+    """
+    base = conciliar(pedido_id)
+    if base.get("status") != "ok":
+        return base
+    conn = db.get_connection()
+    cur = conn.cursor()
+    try:
+        db.execute_query(cur, """
+            SELECT p.estado, p.codigo_pedido, p.enviado_en, x.azeta_pedido,
+                   x.azeta_respuesta, x.azeta_enviado_en
+            FROM pedidos p JOIN compras_pedido_extra x ON x.pedido_id = p.id
+            WHERE p.id = ?
+        """, (pedido_id,))
+        estado, codigo, enviado_en, azeta_pedido, resp, azeta_enviado = cur.fetchone()
+        db.execute_query(cur, "SELECT id, isbn FROM lineas_pedido WHERE pedido_id = ? "
+                              "ORDER BY id", (pedido_id,))
+        ids = [r[0] for r in cur.fetchall()]
+    finally:
+        conn.close()
+    if isinstance(resp, str):
+        resp = json.loads(resp)
+    por_id = {str(l.get("id_linea_pedido")): l for l in (resp or {}).get("lineas") or []}
+    for lid, l in zip(ids, base["lineas"]):
+        a = por_id.get(str(lid))
+        if a is not None:
+            l["reservada"] = _num(a.get("cantidad_reservada"))
+            l["pendiente_proveedor"] = _num(a.get("cantidad_pendiente"))
+            l["precio_sin_iva"] = _num(a.get("precio_siva")) / 100
+            l["descuento"] = _num(a.get("descuento")) / 100
+            l["error_proveedor"] = a.get("error_explicado") or None
+            l["nueva_edicion"] = a.get("ean_nueva_edicion") or None
+            sin = l["pedida"] - l["reservada"] - l["pendiente_proveedor"]
+            l["sin_stock"] = max(0, sin)
+    base.update({"estado": estado, "codigo_pedido": codigo,
+                 "enviado_en": str(enviado_en) if enviado_en else None,
+                 "azeta_pedido": azeta_pedido,
+                 "azeta_enviado_en": str(azeta_enviado) if azeta_enviado else None,
+                 "azeta_resumen": _resumen_azeta(resp) if resp else None})
+    return base

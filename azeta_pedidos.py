@@ -51,8 +51,10 @@ from xml.sax.saxutils import escape
 BASE = os.environ.get(
     "AZETA_WS_BASE",
     "https://www.azetadistribuciones.es/html/servicios_web/rest/index.php")
-USUARIO = os.environ.get("AZETA_WS_USUARIO", "")
-PASSWORD = os.environ.get("AZETA_WS_PASSWORD", "")
+# Son las mismas con las que se entra a su web (AZETA_USER/AZETA_PASS, que ya
+# usa el fetcher de stock). AZETA_WS_* solo si algun dia fueran distintas.
+USUARIO = os.environ.get("AZETA_WS_USUARIO") or os.environ.get("AZETA_USER", "")
+PASSWORD = os.environ.get("AZETA_WS_PASSWORD") or os.environ.get("AZETA_PASS", "")
 # Lo asigna AZETA; sirve para que sepan por donde les entra el pedido.
 ORIGEN = os.environ.get("AZETA_WS_ORIGEN", "")
 TIMEOUT_S = int(os.environ.get("AZETA_WS_TIMEOUT", "45"))
@@ -142,6 +144,8 @@ def _post(servicio: str, xml: str) -> str:
     req = urllib.request.Request(url, data=cuerpo, headers={
         "Content-Type": f"multipart/form-data; boundary={limite}",
         "Accept": "application/xml",
+        # Sin esto su Cloudflare contesta 403 (error 1010) a todo.
+        "User-Agent": "KalamoERP/1.0 (+https://kalamobooks.com)",
     })
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
@@ -268,7 +272,12 @@ def pedido(lineas: list[dict], numero_transaccion: str,
            + "<detalle_pedido>" + "".join(detalle) + "</detalle_pedido>"
            + "</pedido>")
     r = _resultado(_leer(_post("pedido", xml)))
+    # La guia dice que una prueba vuelve con -8. No es verdad (10/12/2026):
+    # vuelve como una real, con reservas y precios, pero sin pedido_azeta y
+    # sin registrar nada. Lo que manda es lo que se pidio, no el codigo.
     r["modo_pruebas"] = pruebas == "S"
+    r["era_prueba"] = pruebas == "S"
+    r["registrado"] = pruebas == "N" and r["codigo_error"] == ""
     r["numero_transaccion"] = numero_transaccion
     return r
 
