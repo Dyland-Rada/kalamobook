@@ -1134,12 +1134,15 @@ def asignar(linea_venta: int, proveedor_email: str, venta: dict | None = None,
                         f"su bolsa ya esta '{est}': no se mueve desde aqui"}
             # Sale de la bolsa vieja
             db.execute_query(cur, "DELETE FROM compras_origen WHERE id = ?", (oid,))
-            db.execute_query(cur, """
-                UPDATE lineas_pedido SET cantidad = cantidad - ? WHERE id = ?
-            """, (uds, lid_old))
-            db.execute_query(cur, """
-                DELETE FROM lineas_pedido WHERE id = ? AND cantidad <= 0
-            """, (lid_old,))
+            # La tabla no admite cantidad 0 ni un instante: si no queda nada
+            # de esa linea se borra, si no se resta.
+            db.execute_query(cur, "SELECT cantidad FROM lineas_pedido WHERE id = ?", (lid_old,))
+            resto = int((cur.fetchone() or [0])[0] or 0) - int(uds or 0)
+            if resto > 0:
+                db.execute_query(cur, "UPDATE lineas_pedido SET cantidad = ? WHERE id = ?",
+                                 (resto, lid_old))
+            else:
+                db.execute_query(cur, "DELETE FROM lineas_pedido WHERE id = ?", (lid_old,))
             db.execute_query(cur, "UPDATE pedidos SET actualizado_en = NOW() WHERE id = ?",
                              (pid_old,))
             movida_de = email_old
