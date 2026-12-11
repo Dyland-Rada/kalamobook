@@ -974,3 +974,333 @@ def seguimiento(pedido_id: int) -> dict:
                  "azeta_enviado_en": str(azeta_enviado) if azeta_enviado else None,
                  "azeta_resumen": _resumen_azeta(resp) if resp else None})
     return base
+
+
+
+# ─── Ventas una a una ────────────────────────────────────────────────────────
+#
+# La vista por venta de Odoo: cada linea vendida, en que situacion esta y en
+# que bolsa. Junta tres fuentes:
+#   - compras_origen: lo que ya esta en una bolsa (y en que estado),
+#   - el plan de recogida: lo vendido que aun no esta en ninguna,
+#   - sinli_envios: si ya ha llegado al almacen en un albaran.
+
+_SITUACION = {"borrador": "bolsa", "generado": "generado", "enviado": "enviado",
+              "confirmado": "enviado", "servido_parcial": "enviado",
+              "servido": "llegado"}
+
+
+def ventas(plan: dict | None = None, limit: int = 2000) -> dict:
+    """
+    Cada linea de venta y su situacion. `plan` es la salida de
+    compras_pedidos.plan_desde_pedidos(con_ficheros=False): si viene, se
+    añaden las ventas que aun no estan en ninguna bolsa.
+    """
+    ensure_schema()
+    marcas = ", ".join("?" for _ in VIVOS)
+    conn = db.get_connection()
+    cur = conn.cursor()
+    try:
+        db.execute_query(cur, f"""
+            SELECT o.linea_venta, o.venta, o.canal, o.fecha_venta, o.isbn,
+                   o.unidades, l.titulo, l.precio_con_iva, p.id, p.codigo_pedido,
+                   p.estado, x.proveedor_email, pr.nombre, p.fecha_pedido,
+                   p.enviado_en, x.generado_en,
+                   COALESCE((SELECT SUM(e.cantidad) FROM sinli_envios e
+                             WHERE e.isbn = o.isbn AND e.proveedor_email = x.proveedor_email
+                               AND CAST(e.fecha_doc AS DATE) >= CAST(o.fecha_venta AS DATE)), 0),
+                   (SELECT MAX(CAST(e.num_albaran AS TEXT)) FROM sinli_envios e
+                     WHERE e.isbn = o.isbn AND e.proveedor_email = x.proveedor_email
+                       AND CAST(e.fecha_doc AS DATE) >= CAST(o.fecha_venta AS DATE))
+            FROM compras_origen o
+            JOIN pedidos p ON p.id = o.pedido_id
+            JOIN compras_pedido_extra x ON x.pedido_id = p.id
+            LEFT JOIN lineas_pedido l ON l.id = o.linea_pedido_id
+            LEFT JOIN proveedores pr ON pr.id = p.proveedor_id
+            WHERE p.estado IN ({marcas})
+            ORDER BY o.fecha_venta DESC NULLS LAST, o.id DESC
+            LIMIT ?
+        """, VIVOS + (limit,))
+        filas = []
+        for (lv, venta, canal, fecha, isbn, uds, titulo, pvp, pid, codigo, estado,
+             email, nombre, fped, env, gen, llegada, albaran) in cur.fetchall():
+            situacion = _SITUACION.get(estado, "bolsa")
+            if int(llegada or 0) >= int(uds or 0) and estado != "borrador":
+                situacion = "llegado"
+            filas.append({
+                "linea_venta": lv, "venta": venta, "canal": canal,
+                "fecha": str(fecha) if fecha else None, "isbn": isbn,
+                "titulo": titulo, "unidades": uds,
+                "precio_con_iva": (pvp / 100) if pvp else None,
+                "situacion": situacion, "pedido_id": pid, "bolsa": codigo,
+                "estado_bolsa": estado, "proveedor_email": email,
+                "proveedor": nombre or email,
+                "via": "azeta" if email == AZETA else "sinli",
+                "generado_en": str(gen) if gen else None,
+                "enviado_en": str(env) if env else None,
+                "llegada": int(llegada or 0), "albaran": albaran,
+            })
+    finally:
+        conn.close()
+
+    if plan:
+        vistas = {f["linea_venta"] for f in filas}
+        for g in plan.get("por_proveedor") or []:
+            for l in g.get("lineas") or []:
+                for o in l.get("origen") or []:
+                    if o.get("linea_venta") in vistas:
+                        continue
+                    filas.append({
+                        "linea_venta": o.get("linea_venta"), "venta": o.get("pedido"),
+                        "canal": o.get("canal"), "fecha": o.get("fecha"),
+                        "isbn": l["isbn"], "titulo": l.get("titulo") or o.get("titulo"),
+                        "unidades": o.get("unidades"),
+                        "precio_con_iva": l.get("precio_con_iva"),
+                        "situacion": "nueva", "pedido_id": None, "bolsa": None,
+                        "proveedor_email": g.get("proveedor_email"),
+                        "proveedor": g.get("nombre") or g.get("proveedor_email"),
+                        "via": "azeta" if g.get("proveedor_email") == AZETA else "sinli"})
+        a_comprar = {g["isbn"]: g for g in plan.get("a_comprar") or []}
+        for s in plan.get("sin_salida") or []:
+            for o in (a_comprar.get(s["isbn"]) or {}).get("origen") or []:
+                filas.append({
+                    "linea_venta": o.get("linea_venta"), "venta": o.get("pedido"),
+                    "canal": o.get("canal"), "fecha": o.get("fecha"),
+                    "isbn": s["isbn"], "titulo": o.get("titulo"),
+                    "unidades": o.get("unidades"), "situacion": "sin",
+                    "pedido_id": None, "bolsa": None, "proveedor_email": None,
+                    "proveedor": None})
+        for a in plan.get("apartados_sin_isbn") or []:
+            filas.append({
+                "linea_venta": a.get("linea_venta"), "venta": a.get("pedido"),
+                "canal": a.get("canal"), "fecha": a.get("fecha"),
+                "isbn": a.get("sku"), "titulo": a.get("titulo"),
+                "unidades": a.get("unidades"), "situacion": "noisbn",
+                "pedido_id": None, "bolsa": None, "proveedor_email": None,
+                "proveedor": None})
+
+    filas.sort(key=lambda f: str(f.get("fecha") or ""), reverse=True)
+    cuenta: dict[str, int] = {}
+    for f in filas:
+        cuenta[f["situacion"]] = cuenta.get(f["situacion"], 0) + 1
+    return {"status": "ok", "ventas": filas, "total": len(filas),
+            "por_situacion": cuenta,
+            "desde": (plan or {}).get("desde")}
+
+
+def asignar(linea_venta: int, proveedor_email: str, venta: dict | None = None,
+            pendiente: bool = False) -> dict:
+    """
+    Mete una linea de venta en la bolsa abierta de ese proveedor (la abre si
+    no hay). Si ya estaba en otra bolsa ABIERTA la mueve; si su bolsa ya se
+    genero o se envio, no se toca: eso se corrige con el proveedor.
+
+    `venta`: {venta, canal, fecha, isbn, titulo, unidades, precio_con_iva}
+    para las que aun no estan en ninguna bolsa (vienen del plan).
+    `pendiente`: pedirla con pendiente aunque el proveedor no tenga stock.
+    """
+    ensure_schema()
+    provs = _proveedores([proveedor_email])
+    prov = provs.get(proveedor_email) or {}
+    if not prov.get("id"):
+        return {"status": "error", "message":
+                f"{proveedor_email} no esta en la tabla de proveedores"}
+    conn = db.get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(f"SELECT pg_advisory_xact_lock({CERROJO})")
+        # Donde esta ahora
+        marcas = ", ".join("?" for _ in VIVOS)
+        db.execute_query(cur, f"""
+            SELECT o.id, o.pedido_id, o.linea_pedido_id, o.isbn, o.unidades,
+                   o.venta, o.canal, o.fecha_venta, p.estado, x.proveedor_email,
+                   l.titulo, l.precio_con_iva
+            FROM compras_origen o
+            JOIN pedidos p ON p.id = o.pedido_id
+            JOIN compras_pedido_extra x ON x.pedido_id = p.id
+            LEFT JOIN lineas_pedido l ON l.id = o.linea_pedido_id
+            WHERE o.linea_venta = ? AND p.estado IN ({marcas})
+        """, (linea_venta,) + VIVOS)
+        actual = cur.fetchone()
+        movida_de = None
+        if actual:
+            (oid, pid_old, lid_old, isbn, uds, nventa, canal, fecha, est,
+             email_old, titulo, pvp_c) = actual
+            if email_old == proveedor_email:
+                return {"status": "ok", "sin_cambios": True,
+                        "message": "ya esta en la bolsa de ese proveedor"}
+            if est != "borrador":
+                return {"status": "error", "message":
+                        f"su bolsa ya esta '{est}': no se mueve desde aqui"}
+            # Sale de la bolsa vieja
+            db.execute_query(cur, "DELETE FROM compras_origen WHERE id = ?", (oid,))
+            db.execute_query(cur, """
+                UPDATE lineas_pedido SET cantidad = cantidad - ? WHERE id = ?
+            """, (uds, lid_old))
+            db.execute_query(cur, """
+                DELETE FROM lineas_pedido WHERE id = ? AND cantidad <= 0
+            """, (lid_old,))
+            db.execute_query(cur, "UPDATE pedidos SET actualizado_en = NOW() WHERE id = ?",
+                             (pid_old,))
+            movida_de = email_old
+            pvp = (pvp_c / 100) if pvp_c else None
+        else:
+            if not venta or not venta.get("isbn"):
+                return {"status": "error", "message":
+                        "esa venta no esta en ninguna bolsa y no llegan sus datos"}
+            isbn = str(venta["isbn"]).strip()
+            uds = int(venta.get("unidades") or 1)
+            nventa, canal = venta.get("venta"), venta.get("canal")
+            fecha, titulo = venta.get("fecha"), venta.get("titulo")
+            pvp = venta.get("precio_con_iva")
+
+        # Entra en la bolsa nueva
+        abierta = _bolsa_abierta(cur, proveedor_email)
+        ahora, hoy = datetime.now(), date.today()
+        if abierta is None:
+            codigo = _codigo(cur, hoy)
+            db.execute_query(cur, """
+                INSERT INTO pedidos (codigo_pedido, proveedor_id, tipo_pedido,
+                    moneda, estado, fecha_pedido, creado_en, actualizado_en)
+                VALUES (?, ?, 'N', 'E', 'borrador', ?, ?, ?) RETURNING id
+            """, (codigo, prov["id"], hoy, ahora, ahora))
+            pedido_id = cur.fetchone()[0]
+            db.execute_query(cur, """
+                INSERT INTO compras_pedido_extra (pedido_id, proveedor_email, codigo_sinli)
+                VALUES (?, ?, ?)
+            """, (pedido_id, proveedor_email, prov.get("codigo_sinli")))
+        else:
+            pedido_id, codigo = abierta
+        quiere = "S" if (pendiente or proveedor_email.lower() in PENDIENTES_SI) else "N"
+        db.execute_query(cur, "SELECT id FROM lineas_pedido WHERE pedido_id = ? AND isbn = ?",
+                         (pedido_id, isbn))
+        r = cur.fetchone()
+        if r:
+            linea_id = r[0]
+            db.execute_query(cur, """
+                UPDATE lineas_pedido SET cantidad = cantidad + ?,
+                       quiere_pendientes = CASE WHEN ? = 'S' THEN 'S' ELSE quiere_pendientes END
+                WHERE id = ?
+            """, (uds, quiere, linea_id))
+        else:
+            db.execute_query(cur, """
+                INSERT INTO lineas_pedido (pedido_id, isbn, ean, titulo, cantidad,
+                    precio_con_iva, quiere_pendientes, origen_pedido, creado_en)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'C', ?) RETURNING id
+            """, (pedido_id, isbn, isbn, (titulo or "")[:500], uds,
+                  _centimos(pvp) or 0, quiere, ahora))
+            linea_id = cur.fetchone()[0]
+        db.execute_query(cur, """
+            INSERT INTO compras_origen (pedido_id, linea_pedido_id, isbn,
+                linea_venta, venta, canal, unidades, fecha_venta)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (pedido_id, linea_id, isbn, linea_venta, nventa, canal, uds, fecha))
+        db.execute_query(cur, "UPDATE pedidos SET actualizado_en = NOW() WHERE id = ?",
+                         (pedido_id,))
+        conn.commit()
+        return {"status": "ok", "pedido_id": pedido_id, "bolsa": codigo,
+                "proveedor": prov.get("nombre") or proveedor_email,
+                "movida_de": movida_de, "pendiente": quiere == "S"}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+# ─── Excel para revisar a mano ───────────────────────────────────────────────
+
+_CABECERA = ["ISBN", "Título", "Uds", "PVP", "Importe", "Pendientes",
+             "Ventas de origen", "Canales"]
+
+
+def _hoja(ws, bolsa: dict):
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    burdeos = PatternFill("solid", fgColor="6E1A1A")
+    ws.append([bolsa["proveedor"]])
+    ws["A1"].font = Font(bold=True, size=14)
+    ws.append([f"Bolsa {bolsa['codigo_pedido']} · {bolsa['estado']} · "
+               f"{'servicio web de AZETA' if bolsa.get('via') == 'azeta' else 'SINLI ' + (bolsa.get('codigo_sinli') or '-')}"
+               f" · {bolsa['proveedor_email']}"])
+    ws["A2"].font = Font(color="6F5A50")
+    ws.append([])
+    ws.append(_CABECERA)
+    for c in ws[4]:
+        c.font = Font(bold=True, color="F8ECE2")
+        c.fill = burdeos
+        c.alignment = Alignment(vertical="center")
+    for l in bolsa.get("lineas") or []:
+        pvp = l.get("precio_con_iva")
+        ventas_ = l.get("ventas") or []
+        ws.append([
+            l["isbn"], l.get("titulo") or "", l["cantidad"], pvp,
+            None, "Sí" if (l.get("quiere_pendientes") or "N").upper() == "S" else "No",
+            ", ".join(v["venta"] for v in ventas_ if v.get("venta")),
+            ", ".join(sorted({v.get("canal") or "" for v in ventas_} - {""})),
+        ])
+        f = ws.max_row
+        ws.cell(f, 1).number_format = "@"
+        ws.cell(f, 4).number_format = '#,##0.00 "€"'
+        ws.cell(f, 5).value = f"=C{f}*D{f}"
+        ws.cell(f, 5).number_format = '#,##0.00 "€"'
+    ultima = ws.max_row
+    ws.append([])
+    ws.append(["Total", "", f"=SUM(C5:C{ultima})", "", f"=SUM(E5:E{ultima})"])
+    t = ws.max_row
+    for c in ws[t]:
+        c.font = Font(bold=True)
+    ws.cell(t, 5).number_format = '#,##0.00 "€"'
+    for i, ancho in enumerate([16, 60, 7, 11, 12, 11, 40, 22], start=1):
+        ws.column_dimensions[get_column_letter(i)].width = ancho
+    ws.freeze_panes = "A5"
+    ws.auto_filter.ref = f"A4:H{ultima}"
+
+
+def _nombre_hoja(nombre: str, usados: set) -> str:
+    base = "".join(c for c in (nombre or "Proveedor") if c not in '[]:*?/\\')[:28].strip() or "Proveedor"
+    n, i = base, 2
+    while n.lower() in usados:
+        n, i = f"{base[:25]} {i}", i + 1
+    usados.add(n.lower())
+    return n
+
+
+def excel(pedido_id: int | None = None, estados: str = "borrador,generado") -> tuple[bytes, str]:
+    """Un .xlsx: de una bolsa, o de todas con una hoja por proveedor."""
+    from io import BytesIO
+    from openpyxl import Workbook
+    if pedido_id:
+        datos = [p for p in listar(limit=1000, con_lineas=True)["pedidos"] if p["id"] == pedido_id]
+        if not datos:
+            raise LookupError("no existe ese pedido")
+    else:
+        datos = listar(estado=estados, limit=1000, con_lineas=True)["pedidos"]
+    wb = Workbook()
+    wb.remove(wb.active)
+    usados: set = set()
+    if not pedido_id:
+        ws = wb.create_sheet("Resumen")
+        ws.append(["Proveedor", "Bolsa", "Estado", "Títulos", "Uds", "Importe PVP"])
+        for p in datos:
+            ws.append([p["proveedor"], p["codigo_pedido"], p["estado"],
+                       p["num_lineas"], p["unidades"], p["importe_pvp"]])
+            ws.cell(ws.max_row, 6).number_format = '#,##0.00 "€"'
+        from openpyxl.styles import Font
+        for c in ws[1]:
+            c.font = Font(bold=True)
+        for col, ancho in zip("ABCDEF", [38, 14, 11, 9, 7, 13]):
+            ws.column_dimensions[col].width = ancho
+        usados.add("resumen")
+    for p in datos:
+        _hoja(wb.create_sheet(_nombre_hoja(p["proveedor"], usados)), p)
+    buf = BytesIO()
+    wb.save(buf)
+    hoy = date.today().strftime("%Y%m%d")
+    if pedido_id:
+        import re as _re
+        prov = _re.sub(r"[^A-Za-z0-9]+", "_", (datos[0]["proveedor"] or "").split(",")[0]).strip("_")
+        nombre = f"Pedido_{datos[0]['codigo_pedido']}_{prov}.xlsx"
+    else:
+        nombre = f"Pedidos_Kalamo_{hoy}.xlsx"
+    return buf.getvalue(), nombre

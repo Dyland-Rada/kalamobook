@@ -3750,6 +3750,76 @@ def _recoger(dry_run: bool, desde: str | None, exigir_fresco: bool) -> dict:
     return r
 
 
+def _ventas(con_nuevas: bool, desde: str | None) -> dict:
+    import compras_pedidos, compras_registro
+    plan = None
+    aviso = None
+    if con_nuevas:
+        try:
+            plan = compras_pedidos.plan_desde_pedidos(None, False, desde, con_ficheros=False)
+        except Exception as e:
+            aviso = f"No se han podido leer las ventas nuevas de Odoo: {type(e).__name__}"
+    r = compras_registro.ventas(plan)
+    if aviso:
+        r["aviso"] = aviso
+    return r
+
+
+@app.get("/api/v1/compras/ventas", tags=["Compras"])
+async def compras_ventas(
+    con_nuevas: bool = Query(True, description="Incluir lo vendido que aun no esta en ninguna bolsa (lee Odoo)"),
+    desde: str | None = Query(None),
+):
+    """Cada linea de venta de Odoo y su situacion: sin proveedor, por recoger, en bolsa, en Excel, llegada."""
+    try:
+        r = await asyncio.to_thread(_ventas, con_nuevas, desde)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
+    return JSONResponse(content=jsonable_encoder(r))
+
+
+@app.post("/api/v1/compras/ventas/{linea_venta}/asignar", tags=["Compras"])
+async def compras_venta_asignar(linea_venta: int, payload: dict = Body(...)):
+    """
+    Mete (o mueve) una linea de venta en la bolsa abierta de un proveedor.
+    Body: {"proveedor_email": "...", "pendiente": false, "venta": {...}}.
+    `venta` solo hace falta si aun no esta en ninguna bolsa.
+    """
+    import compras_registro
+    email = str(payload.get("proveedor_email") or "").strip()
+    if not email:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "falta proveedor_email"})
+    try:
+        r = await asyncio.to_thread(compras_registro.asignar, linea_venta, email,
+                                    payload.get("venta"), bool(payload.get("pendiente")))
+    except Exception as e:
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
+    return JSONResponse(status_code=400 if r.get("status") == "error" else 200,
+                        content=jsonable_encoder(r))
+
+
+@app.get("/api/v1/compras/excel", tags=["Compras"])
+async def compras_excel(
+    pedido_id: int | None = Query(None, description="Una bolsa; sin esto, todas con una hoja por proveedor"),
+    estados: str = Query("borrador,generado"),
+):
+    """El Excel para revisar a mano antes de mandar nada a los proveedores."""
+    import compras_registro
+    from fastapi.responses import Response
+    try:
+        datos, nombre = await asyncio.to_thread(compras_registro.excel, pedido_id, estados)
+    except LookupError as e:
+        return JSONResponse(status_code=404, content={"status": "error", "message": str(e)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": f"{type(e).__name__}: {e}"[:300]})
+    return Response(content=datos,
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{nombre}"'})
+
+
 @app.post("/api/v1/compras/recoger", tags=["Compras"])
 async def compras_recoger(
     dry_run: bool = Query(True, description="Simulacro: lo hace todo y lo deshace"),
